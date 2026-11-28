@@ -26,14 +26,10 @@ dependencies = [
   "anndata",
   "torch",
   "torch_geometric",
-  "torch_sparse",
-  "torch_cluster",
-  "torch_scatter",
   "squidpy",
   "scipy",
   "numpy",
   "pandas",
-  "session-info",
 ]
 urls.Documentation = "https://geome.readthedocs.io/"
 urls.Homepage = "https://github.com/theislab/geome"
