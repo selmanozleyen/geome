@@ -33,7 +33,6 @@ dependencies = [
   "scipy",
   "numpy",
   "pandas",
-  "pytorch_lightning",
   "session-info",
 ]
 urls.Documentation = "https://geome.readthedocs.io/"
@@ -59,6 +58,7 @@ test = [
 doc = [
   "ipykernel",
   "ipython",
+  "lightning",      # the NCEM notebooks' training loop (not executed when building the docs)
   "myst-nb>=1.1",
   "pandas",
   "scverse-misc[sphinx]>=0.1.2",
