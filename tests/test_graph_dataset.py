@@ -161,3 +161,12 @@ def test_a_batch_reads_the_same_graphs_as_one_at_a_time(store):
         _assert_same([single[i] for i in indices], dataset.__getitems__(indices), (*KEYS, "emb"))
     view = dataset[[3, 1]]  # a PyG view: positions map through its indices
     _assert_same([single[3], single[1]], view.__getitems__([0, 1]))
+
+
+def test_store_arrays_are_read_through_zarrs(store):
+    dataset = GraphDataset(store, by=BY, y="ct")
+
+    for elem in dataset._elements.values():
+        arrays = [elem] if isinstance(elem, zarr.Array) else [elem.data, elem.indices]
+        assert all(type(a._async_array.codec_pipeline).__name__ == "ZarrsCodecPipeline" for a in arrays)
+    assert type(zarr.open_group(store)["X/data"]._async_array.codec_pipeline).__name__ != "ZarrsCodecPipeline"

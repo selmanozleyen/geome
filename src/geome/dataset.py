@@ -20,6 +20,11 @@ from zarr.core.sync import sync
 
 from ._zarr import ZarrCSR, gather, read_runs, runs
 
+ZARRS = {"codec_pipeline.path": "zarrs.ZarrsCodecPipeline", "codec_pipeline.file_handle_cache_size": 32}
+"""zarr settings a store's arrays are opened with: the zarrs (Rust) codec pipeline, which reads sharded stores
+much faster than zarr's default, and an open-file cache (no metadata round trip per shard read on Lustre). An
+array keeps the pipeline it was opened with, also when pickled to a worker, so no global zarr setting changes."""
+
 Field = AdRef | LayerAcc | MultiAcc | GraphAcc | str
 """An :mod:`anndata.acc` reference (``A.X``, ``A.layers["k"]``, ``A.obsm["k"]``) or its dotted string (``"layers.k"``)."""
 
@@ -118,7 +123,8 @@ class GraphDataset(PygDataset):
             obs, var_names = read_elem(self.store["obs"]), read_elem(self.store["var"]).index
         self.x_key, self.edges_key = _key(x), f"obsp/{edges}"
         self.extra = {attr: _key(f) for attr, f in (extra or {}).items()}
-        self._elements = {key: self._element(key) for key in [self.x_key, self.edges_key, *self.extra.values()]}
+        with zarr.config.set(ZARRS):
+            self._elements = {key: self._element(key) for key in [self.x_key, self.edges_key, *self.extra.values()]}
         keys, rows = graph_rows(obs, by)
         keep = np.ones(len(rows), bool) if split is None else (keys[split_key].astype(str) == split).to_numpy()
         self._rows = [r for r, k in zip(rows, keep, strict=True) if k]

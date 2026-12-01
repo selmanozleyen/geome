@@ -33,6 +33,7 @@ dependencies = [
   "torch",
   "torch-geometric",
   "zarr>=3.4,<3.5",  # batched store reads use zarr internals (geome/_zarr.py)
+  "zarrs",           # GraphDataset reads stores through the zarrs codec pipeline
 ]
 urls.Documentation = "https://geome.readthedocs.io/"
 urls.Homepage = "https://github.com/theislab/geome"
