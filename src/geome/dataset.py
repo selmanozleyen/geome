@@ -11,12 +11,34 @@ import scipy.sparse as sp
 import torch
 import zarr
 from anndata import AnnData
+from anndata.acc import A, AdRef, GraphAcc, LayerAcc, MultiAcc
 from anndata.io import read_elem, sparse_dataset
 from torch_geometric.data import Data
 from torch_geometric.data import Dataset as PygDataset
 from torch_geometric.utils import from_scipy_sparse_matrix
 
-from ._fields import Field, obs_column, to_path
+Field = AdRef | LayerAcc | MultiAcc | GraphAcc | str
+"""An :mod:`anndata.acc` reference (``A.X``, ``A.layers["k"]``, ``A.obsm["k"]``) or its dotted string (``"layers.k"``)."""
+
+
+def _key(field: Field) -> str:
+    """The key of a whole array in an AnnData and in its zarr store: ``"X"``, ``"layers/k"``, ``"obsm/k"``, ..."""
+    parts = A.to_json(A.resolve(field) if isinstance(field, str) else field)
+    if parts == ["layers", None]:
+        return "X"
+    if len(parts) != 2:
+        raise ValueError(f"{field!r} refers to part of an array ({parts}); a whole array is needed.")
+    return "/".join(parts)
+
+
+def _obs_column(field: Field) -> str:
+    """An ``obs`` column name from a bare name (which may contain dots), ``A.obs["c"]`` or ``"obs.c"``."""
+    if isinstance(field, str) and field.split(".", 1)[0] not in A.ATTRS:
+        return field
+    slot, name = A.to_json(A.resolve(field) if isinstance(field, str) else field)[:2]
+    if slot != "obs":
+        raise ValueError(f"expected an obs column, got {field!r}")
+    return name
 
 
 def _dense(block) -> np.ndarray:
@@ -51,9 +73,9 @@ class GraphDataset(PygDataset):
     by
         ``obs`` column, or columns, whose values define the graphs.
     x
-        Node features: ``"X"``, ``A.layers["k"]``, ``"layers.k"`` or ``"layers/k"``.
+        Node features: ``A.X``, ``A.layers["k"]`` or their dotted strings (``"X"``, ``"layers.k"``).
     y
-        Optional categorical ``obs`` column (bare name or field), one-hot over all of its categories, so
+        Optional categorical ``obs`` column (``"ct"``, ``A.obs["ct"]`` or ``"obs.ct"``), one-hot over all of its categories, so
         every split has the same columns.
     extra
         ``{attribute: field}`` further per-cell arrays, e.g. ``{"emb": A.obsm["latent"]}``.
@@ -91,8 +113,8 @@ class GraphDataset(PygDataset):
         else:
             self.adata, self.store = None, zarr.open_group(source, mode="r")
             obs, var_names = read_elem(self.store["obs"]), read_elem(self.store["var"]).index
-        self.x_key, self.edges_key = to_path(x), f"obsp/{edges}"
-        self.extra = {attr: to_path(f) for attr, f in (extra or {}).items()}
+        self.x_key, self.edges_key = _key(x), f"obsp/{edges}"
+        self.extra = {attr: _key(f) for attr, f in (extra or {}).items()}
         self._elements = {key: self._element(key) for key in [self.x_key, self.edges_key, *self.extra.values()]}
         keys, rows = graph_rows(obs, by)
         keep = np.ones(len(rows), bool) if split is None else (keys[split_key].astype(str) == split).to_numpy()
@@ -105,15 +127,17 @@ class GraphDataset(PygDataset):
         self.var_names = [str(v) for v in var_names]
         self.class_names = self._codes = None
         if y is not None:
-            column = obs[obs_column(y)].astype("category")
+            column = obs[_obs_column(y)].astype("category")
             self.class_names = [str(c) for c in column.cat.categories]
             self._codes = column.cat.codes.to_numpy()
         self._source_row = obs["source_row"].to_numpy() if "source_row" in obs else np.arange(len(obs))
 
     def _element(self, path: str):
         if self.store is None:
-            slot, _, key = path.partition("/")
-            elem = self.adata.X if path == "X" else getattr(self.adata, slot).get(key)
+            try:
+                elem = A.from_json(["layers", None] if path == "X" else path.split("/")).get(self.adata)
+            except KeyError:
+                elem = None
         else:
             elem = self.store[path] if path in self.store else None
             if elem is not None and elem.attrs.get("encoding-type") in ("csr_matrix", "csc_matrix"):

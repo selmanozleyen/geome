@@ -89,7 +89,6 @@ def test_dataset_checks_its_arguments(adata, store):
 def test_every_spelling_gives_the_same_graphs(store):
     datasets = [
         GraphDataset(store, by=BY, x=A.layers["log1p"], y=A.obs["ct"], extra={"emb": A.obsm["latent"]}),
-        GraphDataset(store, by=BY, x="layers/log1p", y="ct", extra={"emb": "obsm/latent"}),
         GraphDataset(store, by=BY, x="layers.log1p", y="obs.ct", extra={"emb": "obsm.latent"}),
     ]
     items = [_items(d) for d in datasets]
