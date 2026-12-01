@@ -1,0 +1,153 @@
+import threading
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import pytest
+import scipy.sparse as sp
+import squidpy as sq
+import torch
+import zarr
+from anndata.acc import A
+from anndata.experimental import read_lazy
+from lightning.fabric.utilities.data import _set_sampler_epoch
+
+from geome import GraphDataModule, GraphDataset, item_generator
+from geome._prefetch import Prefetch
+
+BY = ["split", "sample"]
+KEYS = ("x", "edge_index", "y", "source_row")
+
+
+@pytest.fixture
+def adata():
+    """5 samples x 12 cells, split 3/1/1 by sample, rows shuffled, with a neighbour graph built per graph."""
+    rng = np.random.default_rng(0)
+    samples, n_per = ["s1", "s2", "s3", "s4", "s5"], 12
+    n = n_per * len(samples)
+    x = rng.poisson(1.0, size=(n, 6)).astype(np.float32)
+    adata = ad.AnnData(X=sp.csr_matrix(x))
+    adata.var_names = [f"g{i}" for i in range(6)]
+    adata.layers["log1p"] = sp.csr_matrix(np.log1p(x))
+    adata.obsm["spatial"] = rng.uniform(0, 100, size=(n, 2))
+    adata.obsm["latent"] = rng.normal(size=(n, 3)).astype(np.float32)
+    adata.obs["sample"] = pd.Categorical(np.repeat(samples, n_per))
+    adata = adata[rng.permutation(n)].copy()
+    split = {"s1": "train", "s2": "train", "s3": "train", "s4": "val", "s5": "test"}
+    adata.obs["split"] = pd.Categorical(adata.obs["sample"].map(split).astype(str))
+    adata.obs["ct"] = pd.Categorical(rng.choice(["A", "B", "C"], size=n))
+    adata.obs["source_row"] = np.arange(n)
+    adata.obs["graph"] = pd.Categorical(adata.obs["split"].astype(str) + "/" + adata.obs["sample"].astype(str))
+    sq.gr.spatial_neighbors(adata, library_key="graph", n_neighs=4, coord_type="generic")
+    return adata
+
+
+@pytest.fixture
+def store(adata, tmp_path):
+    """``adata`` as a zarr store ordered so that every graph is one run of rows."""
+    order = adata.obs.sort_values(BY, kind="stable").index
+    adata[order].copy().write_zarr(tmp_path / "o.zarr")
+    return tmp_path / "o.zarr"
+
+
+def _items(dataset):
+    return [dataset[i] for i in range(len(dataset))]
+
+
+def _assert_same(a_items, b_items, keys=KEYS):
+    for a, b in zip(a_items, b_items, strict=True):
+        for key in keys:
+            assert torch.equal(a[key], b[key]), key
+
+
+def test_any_source_gives_the_same_graphs(adata, store, tmp_path):
+    ad.read_zarr(store).write_h5ad(tmp_path / "o.h5ad")
+    sources = {
+        "in memory, unordered": adata,
+        "in memory, ordered": ad.read_zarr(store),
+        "anndata read_lazy": read_lazy(zarr.open_group(store, mode="r")),
+        "backed h5ad": ad.read_h5ad(tmp_path / "o.h5ad", backed="r"),
+    }
+    reference = _items(GraphDataset(store, by=BY, y="ct"))
+    assert len(reference) == 5
+    for source in sources.values():
+        _assert_same(reference, _items(GraphDataset(source, by=BY, y="ct")))
+
+
+def test_dataset_checks_its_arguments(adata, store):
+    with pytest.raises(KeyError, match="spatial_neighbors"):
+        GraphDataset(adata, by=BY, edges="missing")
+    with pytest.raises(ValueError, match="split needs 'split'"):
+        GraphDataset(store, by="sample", split="train")
+    with pytest.raises(ValueError, match="not ordered by"):
+        GraphDataset(store, by="ct")  # cell types are scattered over the store's rows
+    with pytest.raises(ValueError, match="level"):
+        GraphDataset(store, by=BY, y="ct").label_counts("graphs")
+    assert len(GraphDataset(store, by=BY)) == 5 and len(GraphDataset(store, by=BY, split="train")) == 3
+
+
+def test_every_spelling_gives_the_same_graphs(store):
+    datasets = [
+        GraphDataset(store, by=BY, x=A.layers["log1p"], y=A.obs["ct"], extra={"emb": A.obsm["latent"]}),
+        GraphDataset(store, by=BY, x="layers/log1p", y="ct", extra={"emb": "obsm/latent"}),
+        GraphDataset(store, by=BY, x="layers.log1p", y="obs.ct", extra={"emb": "obsm.latent"}),
+    ]
+    items = [_items(d) for d in datasets]
+    for other in items[1:]:
+        _assert_same(items[0], other, (*KEYS, "emb"))
+    assert np.asarray(items[0][0].emb).shape[1] == 3
+
+
+def _datamodule(path, **kwargs):
+    ds = {s: GraphDataset(path, by=BY, y="ct", split=s) for s in ("train", "val", "test")}
+    return GraphDataModule(**ds, predict=GraphDataset(path, by=BY, y="ct"), **kwargs)
+
+
+def test_datamodule_hands_idx_epoch_and_split_to_the_item_transform(store):
+    seen = []
+
+    def item_transform(data, *, idx, epoch, split):
+        seen.append((split, epoch))
+        data.noise = torch.rand(1, generator=item_generator(0, idx, epoch if split == "train" else None))
+        return data
+
+    dm = _datamodule(store, batch_size=2, item_transform=item_transform)
+    val = [b.noise for b in dm.val_dataloader()]
+    assert sum(b.num_graphs for b in dm.train_dataloader()) == 3
+    assert sum(b.num_graphs for b in dm.predict_dataloader()) == 5
+    loader = dm.train_dataloader()
+    _set_sampler_epoch(loader, 3)  # what Lightning's fit loop does before every epoch
+    list(loader)
+    assert ("train", 3) in seen and {s for s, _ in seen} == {"train", "val", "predict"}
+    assert [b.noise for b in dm.val_dataloader()][0].tolist() == val[0].tolist()
+
+
+def test_train_shuffle_depends_on_seed_and_epoch_only(store):
+    def order(epoch, seed=0):
+        dm = _datamodule(store, seed=seed)
+        dm.set_epoch(epoch)
+        return [int(b.source_row[0]) for b in dm.train_dataloader()]
+
+    assert order(0) == order(0) and order(5, seed=1) == order(5, seed=1)
+    assert len({tuple(order(e)) for e in range(6)}) > 1
+
+
+def test_datamodule_rejects_splits_with_different_genes(adata, store):
+    other = adata.copy()
+    other.var_names = [f"other{i}" for i in range(other.n_vars)]
+    with pytest.raises(ValueError, match="var_names"):
+        GraphDataModule(train=GraphDataset(store, by=BY, split="train"), val=GraphDataset(other, by=BY, split="val"))
+
+
+def test_prefetch_releases_its_thread_on_early_exit_and_forwards_errors():
+    before = threading.active_count()
+    for _ in Prefetch(range(1000), depth=2):
+        break
+    assert threading.active_count() == before
+
+    def broken():
+        yield 1
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        list(Prefetch(broken()))
