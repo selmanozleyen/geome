@@ -31,4 +31,19 @@ and this project adheres to [Semantic Versioning][].
 
 ### Added
 
+-   `GraphDataset(source, by=, x=, y=, extra=, split=, split_key=, edges=)`: one PyG graph per value of the `by`
+    columns of `obs`, from an AnnData (in memory, backed or lazy) or a zarr store (a path, a `zarr.Group` or any
+    zarr store) whose rows are sorted by `by`. Fields are `anndata.acc` references or their dotted strings. Graphs
+    carry `x`, `edge_index` (from `obsp[edges]`), `row` (the cells' row positions in `source`), a one-hot `y`
+    over all of the column's categories, and the `extra` arrays. From a store, a batch of graphs is read in one
+    zarr selection per array, through the zarrs codec pipeline.
+-   `GraphDataModule(train=, val=, test=, predict=, item_transform=, seed=)`: train shuffled by `(seed, epoch)`,
+    `item_transform(data, *, idx, epoch, split)` per graph, batches loaded on a prefetch thread; `item_generator`
+    gives the per-item random generator. `graph_rows(obs, by)` gives each graph's rows.
 -   Basic tool, preprocessing and plotting functions
+
+### Deprecated
+
+-   `geome.ann2data`, `geome.iterables` and `geome.transforms` warn with a `FutureWarning` on import and will be
+    removed, with `geome.utils`, which only they use: put the graphs in `obsp` (e.g. squidpy's
+    `spatial_neighbors_radius` with `library_key=`) and use `GraphDataset`. `import geome` no longer imports them.

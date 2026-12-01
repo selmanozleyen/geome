@@ -1,9 +1,9 @@
 # API
 
-## AnnData to Data
+## Graphs from an AnnData
 
 ```{eval-rst}
-.. automodule:: geome.anndata2data
+.. automodule:: geome.dataset
     :members:
 
 ```
@@ -15,3 +15,8 @@
     :members:
 
 ```
+
+## Deprecated
+
+`geome.ann2data`, `geome.iterables` and `geome.transforms` warn on import and will be removed; use
+{class}`geome.GraphDataset` with the graphs in `obsp`.

@@ -17,6 +17,7 @@ from torch_geometric.data import Data
 from torch_geometric.data import Dataset as PygDataset
 from torch_geometric.utils import from_scipy_sparse_matrix
 from zarr.core.sync import sync
+from zarr.storage import StoreLike
 
 from ._zarr import ZarrCSR, gather, read_runs, runs
 
@@ -69,15 +70,15 @@ class GraphDataset(PygDataset):
     """One :class:`~torch_geometric.data.Data` per value of the ``by`` columns of ``obs``.
 
     Each graph has ``x`` (``[N, G]`` float32), ``edge_index`` from the graph's block of ``obsp[edges]``,
-    ``source_row`` (the cells' rows in the file :func:`~anndata_ooc.write_ordered` read, else in the
-    source), a one-hot ``y`` if ``y`` is given, and one attribute per ``extra`` entry.
+    ``row`` (the cells' row positions in ``source``), a one-hot ``y`` if ``y`` is given, and one attribute per
+    ``extra`` entry.
 
     Parameters
     ----------
     source
-        An AnnData in memory, or the path of a zarr store in which every graph is one contiguous run of
-        rows, as :func:`~anndata_ooc.write_ordered` writes it with the same ``by``. A graph is read as one
-        slice per array.
+        An AnnData (in memory, backed or lazy), or a zarr AnnData store: its path, a :class:`zarr.Group`, or any
+        zarr store, e.g. a read-only store over kerchunk references. In a store every graph must be one
+        contiguous run of rows (rows sorted by ``by``), so that a graph is read as one slice per array.
     by
         ``obs`` column, or columns, whose values define the graphs.
     x
@@ -92,13 +93,13 @@ class GraphDataset(PygDataset):
     split_key
         The ``by`` column holding the split, e.g. ``by=["split", "sample"]``.
     edges
-        The ``obsp`` matrix holding the graph, built per graph, e.g. with
-        ``sq.gr.spatial_neighbors(adata, library_key=...)``.
+        The ``obsp`` matrix holding the graphs, built per graph: with no edge between graphs, e.g. squidpy's
+        ``spatial_neighbors_radius(adata, library_key=...)`` with a column naming each graph as the library.
     """
 
     def __init__(
         self,
-        source: AnnData | str | os.PathLike,
+        source: AnnData | str | os.PathLike | zarr.Group | StoreLike,
         *,
         by: str | Sequence[str],
         x: Field = "X",
@@ -119,7 +120,8 @@ class GraphDataset(PygDataset):
             obs, var_names = source.obs, source.var_names
             obs = obs.to_memory() if hasattr(obs, "to_memory") else obs  # anndata's read_lazy: xarray-backed obs
         else:
-            self.adata, self.store = None, zarr.open_group(source, mode="r")
+            group = source if isinstance(source, zarr.Group) else zarr.open_group(source, mode="r")
+            self.adata, self.store = None, group
             obs, var_names = read_elem(self.store["obs"]), read_elem(self.store["var"]).index
         self.x_key, self.edges_key = _key(x), f"obsp/{edges}"
         self.extra = {attr: _key(f) for attr, f in (extra or {}).items()}
@@ -131,7 +133,7 @@ class GraphDataset(PygDataset):
         if self.store is not None and any(len(r) and r[-1] - r[0] + 1 != len(r) for r in self._rows):
             raise ValueError(
                 f"{source} is not ordered by {by}: a graph's rows are not contiguous, so it cannot be read as "
-                "a slice. Write it with anndata_ooc.write_ordered(..., by=...) first."
+                "a slice. Write the store with its rows sorted by those columns."
             )
         self.var_names = [str(v) for v in var_names]
         self.class_names = self._codes = None
@@ -139,7 +141,6 @@ class GraphDataset(PygDataset):
             column = obs[_obs_column(y)].astype("category")
             self.class_names = [str(c) for c in column.cat.categories]
             self._codes = column.cat.codes.to_numpy()
-        self._source_row = obs["source_row"].to_numpy() if "source_row" in obs else np.arange(len(obs))
 
     def _element(self, path: str):
         if self.store is None:
@@ -156,7 +157,9 @@ class GraphDataset(PygDataset):
                 raise TypeError(f"{path!r} is a {encoding}; a store's arrays must be dense or CSR.")
         if elem is None:
             hint = (
-                " Build it per graph, e.g. sq.gr.spatial_neighbors(adata, library_key=...)." if "obsp/" in path else ""
+                " Build it per graph, e.g. sq.gr.spatial_neighbors_radius(adata, library_key=...)."
+                if "obsp/" in path
+                else ""
             )
             raise KeyError(f"the source has no {path!r}.{hint}")
         return elem
@@ -247,7 +250,7 @@ class GraphDataset(PygDataset):
             data = Data(
                 x=torch.from_numpy(_dense(blocks[self.x_key][k]).astype(np.float32, copy=False)),
                 edge_index=from_scipy_sparse_matrix(blocks[self.edges_key][k])[0],
-                source_row=torch.from_numpy(self._source_row[r].astype(np.int64)),
+                row=torch.from_numpy(r.astype(np.int64)),
             )
             if self._codes is not None:
                 codes = torch.from_numpy(self._codes[r].astype(np.int64))

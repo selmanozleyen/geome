@@ -16,7 +16,7 @@ from geome import GraphDataModule, GraphDataset, item_generator
 from geome._prefetch import Prefetch
 
 BY = ["split", "sample"]
-KEYS = ("x", "edge_index", "y", "source_row")
+KEYS = ("x", "edge_index", "y")
 
 
 @pytest.fixture
@@ -36,7 +36,7 @@ def adata():
     split = {"s1": "train", "s2": "train", "s3": "train", "s4": "val", "s5": "test"}
     adata.obs["split"] = pd.Categorical(adata.obs["sample"].map(split).astype(str))
     adata.obs["ct"] = pd.Categorical(rng.choice(["A", "B", "C"], size=n))
-    adata.obs["source_row"] = np.arange(n)
+    adata.obs["source_row"] = np.arange(n)  # a column such a store may carry; GraphDataset's ``row`` ignores it
     adata.obs["graph"] = pd.Categorical(adata.obs["split"].astype(str) + "/" + adata.obs["sample"].astype(str))
     sq.gr.spatial_neighbors(adata, library_key="graph", n_neighs=4, coord_type="generic")
     return adata
@@ -72,6 +72,23 @@ def test_any_source_gives_the_same_graphs(adata, store, tmp_path):
     assert len(reference) == 5
     for source in sources.values():
         _assert_same(reference, _items(GraphDataset(source, by=BY, y="ct")))
+
+
+@pytest.mark.parametrize("kind", ["path", "group", "fsspec store"])
+def test_a_store_can_be_given_as_a_group_or_any_zarr_store(store, kind):
+    source = {
+        "path": store,
+        "group": zarr.open_group(store, mode="r"),
+        "fsspec store": zarr.storage.FsspecStore.from_url(f"file://{store}", read_only=True),
+    }[kind]
+    _assert_same(_items(GraphDataset(store, by=BY, y="ct")), _items(GraphDataset(source, by=BY, y="ct")))
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_row_is_the_cells_position_in_the_source(adata, store, ordered):
+    source = ad.read_zarr(store) if ordered else adata
+    for graph in _items(GraphDataset(store if ordered else adata, by=BY)):
+        np.testing.assert_array_equal(graph.x.numpy(), source.X[graph.row.numpy()].toarray())
 
 
 def test_dataset_checks_its_arguments(adata, store):
@@ -125,7 +142,7 @@ def test_train_shuffle_depends_on_seed_and_epoch_only(store):
     def order(epoch, seed=0):
         dm = _datamodule(store, seed=seed)
         dm.set_epoch(epoch)
-        return [int(b.source_row[0]) for b in dm.train_dataloader()]
+        return [int(b.row[0]) for b in dm.train_dataloader()]
 
     assert order(0) == order(0) and order(5, seed=1) == order(5, seed=1)
     assert len({tuple(order(e)) for e in range(6)}) > 1
