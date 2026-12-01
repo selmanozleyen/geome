@@ -150,3 +150,14 @@ def test_prefetch_releases_its_thread_on_early_exit_and_forwards_errors():
 
     with pytest.raises(ValueError, match="boom"):
         list(Prefetch(broken()))
+
+
+def test_a_batch_reads_the_same_graphs_as_one_at_a_time(store):
+    """Batched store reads merge touching row ranges; any order and subset gives the in-memory path's graphs."""
+    kwargs = {"by": BY, "y": "ct", "extra": {"emb": A.obsm["latent"]}}
+    dataset = GraphDataset(store, **kwargs)
+    single = _items(GraphDataset(ad.read_zarr(store), **kwargs))  # one slice per graph, no batching
+    for indices in ([0, 1, 2, 3, 4], [4, 0, 2], [3], [1, 2]):
+        _assert_same([single[i] for i in indices], dataset.__getitems__(indices), (*KEYS, "emb"))
+    view = dataset[[3, 1]]  # a PyG view: positions map through its indices
+    _assert_same([single[3], single[1]], view.__getitems__([0, 1]))

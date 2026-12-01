@@ -12,10 +12,13 @@ import torch
 import zarr
 from anndata import AnnData
 from anndata.acc import A, AdRef, GraphAcc, LayerAcc, MultiAcc
-from anndata.io import read_elem, sparse_dataset
+from anndata.io import read_elem
 from torch_geometric.data import Data
 from torch_geometric.data import Dataset as PygDataset
 from torch_geometric.utils import from_scipy_sparse_matrix
+from zarr.core.sync import sync
+
+from ._zarr import ZarrCSR, gather, read_runs, runs
 
 Field = AdRef | LayerAcc | MultiAcc | GraphAcc | str
 """An :mod:`anndata.acc` reference (``A.X``, ``A.layers["k"]``, ``A.obsm["k"]``) or its dotted string (``"layers.k"``)."""
@@ -140,14 +143,60 @@ class GraphDataset(PygDataset):
                 elem = None
         else:
             elem = self.store[path] if path in self.store else None
-            if elem is not None and elem.attrs.get("encoding-type") in ("csr_matrix", "csc_matrix"):
-                elem = sparse_dataset(elem)
+            encoding = None if elem is None else elem.attrs.get("encoding-type")
+            if encoding == "csr_matrix":
+                elem = ZarrCSR(elem)
+            elif elem is not None and not isinstance(elem, zarr.Array):
+                raise TypeError(f"{path!r} is a {encoding}; a store's arrays must be dense or CSR.")
         if elem is None:
             hint = (
                 " Build it per graph, e.g. sq.gr.spatial_neighbors(adata, library_key=...)." if "obsp/" in path else ""
             )
             raise KeyError(f"the source has no {path!r}.{hint}")
         return elem
+
+    def _read_batch(self, rows: list[np.ndarray]) -> dict[str, list]:
+        """For each array, one block per graph in ``rows``.
+
+        From a store every array is read once for the whole batch: the graphs' row ranges, merged where they
+        touch, as one selection, and all arrays' selections awaited together. In memory, one slice per graph.
+        """
+        keys = [self.x_key, self.edges_key, *self.extra.values()]
+        if self.store is None:
+            return {key: [self._read(key, r) for r in rows] for key in keys}
+        order = np.argsort([int(r[0]) for r in rows], kind="stable")  # read in store order
+        ordered = [rows[i] for i in order]
+        merged = runs(np.asarray([int(r[0]) for r in ordered]), np.asarray([int(r[-1]) + 1 for r in ordered]))
+        every = np.concatenate(ordered)
+        bounds = np.cumsum([len(r) for r in ordered])[:-1]
+        coroutines, plan = [], []
+        for key in keys:
+            elem = self._elements[key]
+            plan.append((key, elem, len(coroutines)))
+            if isinstance(elem, zarr.Array):
+                coroutines.append(read_runs(elem, merged, 0))
+            else:
+                nnz = [(int(elem.indptr[a]), int(elem.indptr[b])) for a, b in merged]
+                coroutines += [read_runs(elem.data, nnz, 0), read_runs(elem.indices, nnz, 0)]
+        results = sync(gather(coroutines))
+        out = {}
+        for key, elem, i in plan:
+            if isinstance(elem, zarr.Array):
+                blocks = np.split(results[i], bounds)
+            else:
+                data, indices = results[i], results[i + 1]
+                counts = np.split(elem.indptr[every + 1] - elem.indptr[every], bounds)
+                blocks, offset = [], 0
+                for r, c in zip(ordered, counts, strict=True):
+                    ptr = np.r_[0, np.cumsum(c)]
+                    end = offset + ptr[-1]
+                    block = sp.csr_matrix((data[offset:end], indices[offset:end], ptr), shape=(len(r), elem.width))
+                    blocks.append(block[:, int(r[0]) : int(r[-1]) + 1] if key.startswith("obsp/") else block)
+                    offset = end
+            out[key] = [None] * len(rows)
+            for j, i_row in enumerate(order):
+                out[key][i_row] = blocks[j]
+        return out
 
     def _read(self, path: str, rows: np.ndarray):
         elem = self._elements[path]
@@ -176,19 +225,31 @@ class GraphDataset(PygDataset):
         return 0 if self.class_names is None else len(self.class_names)
 
     def get(self, idx: int) -> Data:
-        """Graph ``idx``, read as one slice per array."""
-        rows = self._rows[idx]
-        data = Data(
-            x=torch.from_numpy(_dense(self._read(self.x_key, rows)).astype(np.float32, copy=False)),
-            edge_index=from_scipy_sparse_matrix(self._read(self.edges_key, rows))[0],
-            source_row=torch.from_numpy(self._source_row[rows].astype(np.int64)),
-        )
-        if self._codes is not None:
-            codes = torch.from_numpy(self._codes[rows].astype(np.int64))
-            data.y = torch.nn.functional.one_hot(codes, len(self.class_names)).float()
-        for attr, key in self.extra.items():
-            data[attr] = torch.from_numpy(_dense(self._read(key, rows)))
-        return data
+        """Graph ``idx``."""
+        return self._graphs([idx])[0]
+
+    def __getitems__(self, indices: Sequence[int]) -> list[Data]:
+        """The graphs at ``indices``, read together (what a DataLoader calls per batch), with ``transform``."""
+        graphs = self._graphs([self.indices()[i] for i in indices])
+        return graphs if self.transform is None else [self.transform(d) for d in graphs]
+
+    def _graphs(self, ids: Sequence[int]) -> list[Data]:
+        rows = [self._rows[i] for i in ids]
+        blocks = self._read_batch(rows)
+        out = []
+        for k, r in enumerate(rows):
+            data = Data(
+                x=torch.from_numpy(_dense(blocks[self.x_key][k]).astype(np.float32, copy=False)),
+                edge_index=from_scipy_sparse_matrix(blocks[self.edges_key][k])[0],
+                source_row=torch.from_numpy(self._source_row[r].astype(np.int64)),
+            )
+            if self._codes is not None:
+                codes = torch.from_numpy(self._codes[r].astype(np.int64))
+                data.y = torch.nn.functional.one_hot(codes, len(self.class_names)).float()
+            for attr, key in self.extra.items():
+                data[attr] = torch.from_numpy(_dense(blocks[key][k]))
+            out.append(data)
+        return out
 
     def label_counts(self, level: str = "node") -> np.ndarray:
         """Per-category counts over this dataset's graphs: cells (``"node"``) or graphs by majority (``"graph"``)."""

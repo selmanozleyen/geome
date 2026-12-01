@@ -32,7 +32,7 @@ dependencies = [
   "squidpy",
   "torch",
   "torch-geometric",
-  "zarr>=3",         # GraphDataset reads stores directly
+  "zarr>=3.4,<3.5",  # batched store reads use zarr internals (geome/_zarr.py)
 ]
 urls.Documentation = "https://geome.readthedocs.io/"
 urls.Homepage = "https://github.com/theislab/geome"
