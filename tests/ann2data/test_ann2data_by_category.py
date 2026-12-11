@@ -5,7 +5,7 @@ import torch
 from geome import ann2data, iterables, transforms
 
 
-def test_sample_case_ann2data_basic():
+def test_ann2data_by_category_matches_the_whole_graph():
     coordinates = np.random.rand(50, 2)
     # make sure that there are two clusters of spatial coordinates
     # so that the resulting splits number of edges will be the same
@@ -68,7 +68,7 @@ def test_sample_case_ann2data_basic():
     for a in adatas:
         ct = a.obs["cell_type"].values[0]
         ct_idx = np.where(np.array(cell_type) == ct)[0]
-        np.allclose(
+        assert np.allclose(
             a.obsp["graph_distances"].todense(),
             big_adata.obsp["graph_distances"][ct_idx, :][:, ct_idx].todense(),
         )

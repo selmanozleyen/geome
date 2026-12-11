@@ -1,50 +1,43 @@
 [build-system]
 build-backend = "hatchling.build"
-requires = [ "hatchling", "hatch-vcs" ]
+requires = [ "hatch-vcs", "hatchling" ]
 
 [project]
 name = "geome"
-dynamic = [ "version" ]
 description = "Geometric Learning for Genome Data"
 readme = "README.md"
 license = { file = "LICENSE" }
-authors = [
-  { name = "Marcella Toth" },
-]
 maintainers = [
   { name = "Marcella Toth", email = "toth.marcella@gmail.com" },
   { name = "Selman Ozleyen", email = "syozleyen@gmail.com" },
   { name = "Chelsea Bright", email = "chels.alex.bright@gmail.com" },
+]
+authors = [
+  { name = "Marcella Toth" },
 ]
 requires-python = ">=3.12"
 classifiers = [
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
 ]
+dynamic = [ "version" ]
 dependencies = [
-  "anndata",
-  "torch",
-  "torch_geometric",
-  "torch_sparse",
-  "torch_cluster",
-  "torch_scatter",
-  "squidpy",
-  "scipy",
+  "anndata>=0.13.4", # anndata.acc field references (GraphDataset): A.resolve and A.to_json work from 0.13.4
+  "lightning",       # GraphDataModule
   "numpy",
   "pandas",
-  "pytorch_lightning",
-  "session-info",
+  "scipy",
+  "squidpy",
+  "torch",
+  "torch-geometric",
+  "zarr>=3.4,<3.5",  # batched store reads use zarr internals (geome/_zarr.py)
+  "zarrs",           # GraphDataset reads stores through the zarrs codec pipeline
 ]
 urls.Documentation = "https://geome.readthedocs.io/"
 urls.Homepage = "https://github.com/theislab/geome"
 urls.Source = "https://github.com/theislab/geome"
-
-[tool.hatch.version]
-source = "vcs"
-
-[tool.hatch.build.hooks.vcs]
-version-file = "src/geome/_version.py"
 
 [dependency-groups]
 dev = [
@@ -73,6 +66,8 @@ doc = [
 ]
 
 [tool.hatch]
+version.source = "vcs"
+build.hooks.vcs.version-file = "src/geome/_version.py"
 envs.default.installer = "uv"
 envs.default.dependency-groups = [ "dev" ]
 envs.docs.scripts.build = "sphinx-build -M html docs docs/_build -W {args}"

@@ -6,7 +6,7 @@ import torch
 from geome.models.modules.graph_ae import GraphAE
 
 # from models.modules.graph_ae import GraphAE
-import pytorch_lightning as pl
+import lightning.pytorch as pl
 from torch_geometric.data import Batch
 
 
