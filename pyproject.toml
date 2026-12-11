@@ -24,7 +24,7 @@ classifiers = [
 ]
 dynamic = [ "version" ]
 dependencies = [
-  "anndata>=0.13",   # anndata.acc field references (GraphDataset)
+  "anndata>=0.13.4", # anndata.acc field references (GraphDataset): A.resolve and A.to_json work from 0.13.4
   "lightning",       # GraphDataModule
   "numpy",
   "pandas",
@@ -52,7 +52,6 @@ test = [
 doc = [
   "ipykernel",
   "ipython",
-  "lightning",                   # the NCEM notebooks' training loop (not executed when building the docs)
   "myst-nb>=1.1",
   "pandas",
   "scverse-misc[sphinx]>=0.1.2",

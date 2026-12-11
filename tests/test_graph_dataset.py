@@ -1,4 +1,5 @@
 import threading
+from types import SimpleNamespace
 
 import anndata as ad
 import numpy as np
@@ -11,6 +12,7 @@ import zarr
 from anndata.acc import A
 from anndata.experimental import read_lazy
 from lightning.fabric.utilities.data import _set_sampler_epoch
+from torch_geometric.loader import DataLoader
 
 from geome import GraphDataModule, GraphDataset, item_generator
 from geome._prefetch import Prefetch
@@ -91,22 +93,73 @@ def test_row_is_the_cells_position_in_the_source(adata, store, ordered):
         np.testing.assert_array_equal(graph.x.numpy(), source.X[graph.row.numpy()].toarray())
 
 
-def test_dataset_checks_its_arguments(adata, store):
-    with pytest.raises(KeyError, match="spatial_neighbors"):
-        GraphDataset(adata, by=BY, edges="missing")
-    with pytest.raises(ValueError, match="split needs 'split'"):
-        GraphDataset(store, by="sample", split="train")
+def _without_ct(adata):
+    adata.obs.loc[adata.obs_names[0], "ct"] = None
+    return adata
+
+
+WRONG = {
+    "no such edges": (lambda a: GraphDataset(a, by=BY, edges="missing"), KeyError, "spatial_neighbors"),
+    "split not in by": (lambda a: GraphDataset(a, by="sample", split="train"), ValueError, "split needs 'split'"),
+    "misspelled split": (lambda a: GraphDataset(a, by=BY, split="trian"), ValueError, r"no graph has split='trian'"),
+    "x not X or a layer": (lambda a: GraphDataset(a, by=BY, x=A.obsm["latent"]), ValueError, "expected an layers"),
+    "edges not obsp": (lambda a: GraphDataset(a, by=BY, edges=A.obsm["latent"]), ValueError, "expected an obsp"),
+    "part of an array": (lambda a: GraphDataset(a, by=BY, x=A.X[:, "g0"]), ValueError, "a whole array is needed"),
+    "y not an obs column": (lambda a: GraphDataset(a, by=BY, y=A.obsm["latent"]), ValueError, "expected an obs"),
+    "cells without y": (lambda a: GraphDataset(_without_ct(a), by=BY, y="ct"), ValueError, "1 cells in the graphs"),
+    "label_counts level": (
+        lambda a: GraphDataset(a, by=BY, y="ct").label_counts("graphs"), ValueError, "level must be"
+    ),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(("make", "error", "match"), WRONG.values(), ids=WRONG)
+def test_dataset_checks_its_arguments(adata, make, error, match):
+    with pytest.raises(error, match=match):
+        make(adata)
+
+
+def test_a_store_must_be_ordered_by_the_graphs(store):
     with pytest.raises(ValueError, match="not ordered by"):
         GraphDataset(store, by="ct")  # cell types are scattered over the store's rows
-    with pytest.raises(ValueError, match="level"):
-        GraphDataset(store, by=BY, y="ct").label_counts("graphs")
     assert len(GraphDataset(store, by=BY)) == 5 and len(GraphDataset(store, by=BY, split="train")) == 3
+
+
+def test_graphs_never_share_memory_with_the_source(adata):
+    adata.X = adata.X.toarray()
+    adata.obsm["latent"] = np.ascontiguousarray(adata.obsm["latent"])
+    graph = GraphDataset(adata[adata.obs.sort_values(BY).index].copy(), by=BY, extra={"emb": A.obsm["latent"]})
+    before = graph.adata.X.copy(), graph.adata.obsm["latent"].copy()
+    item = graph[0]
+    item.x[:] = -1
+    item.emb[:] = -1
+    np.testing.assert_array_equal(graph.adata.X, before[0])
+    np.testing.assert_array_equal(graph.adata.obsm["latent"], before[1])
+
+
+def test_a_dense_graph_in_a_store_gives_the_same_edges(adata, tmp_path):
+    ordered = adata[adata.obs.sort_values(BY, kind="stable").index].copy()
+    ordered.obsp["spatial_connectivities"] = ordered.obsp["spatial_connectivities"].toarray()
+    ordered.write_zarr(tmp_path / "dense.zarr")
+    in_memory, stored = (GraphDataset(src, by=BY) for src in (ordered, tmp_path / "dense.zarr"))
+    _assert_same(_items(in_memory), _items(stored), ("x", "edge_index"))
 
 
 def test_every_spelling_gives_the_same_graphs(store):
     datasets = [
         GraphDataset(store, by=BY, x=A.layers["log1p"], y=A.obs["ct"], extra={"emb": A.obsm["latent"]}),
         GraphDataset(store, by=BY, x="layers.log1p", y="obs.ct", extra={"emb": "obsm.latent"}),
+        GraphDataset(
+            store,
+            by=[A.obs["split"], "obs.sample"],
+            x="layers.log1p",
+            y="ct",
+            extra={"emb": "obsm.latent"},
+            edges=A.obsp["spatial_connectivities"],
+        ),
+        GraphDataset(
+            store, by=BY, x="layers.log1p", y="ct", extra={"emb": "obsm.latent"}, edges="obsp.spatial_connectivities"
+        ),
     ]
     items = [_items(d) for d in datasets]
     for other in items[1:]:
@@ -153,6 +206,13 @@ def test_datamodule_rejects_splits_with_different_genes(adata, store):
     other.var_names = [f"other{i}" for i in range(other.n_vars)]
     with pytest.raises(ValueError, match="var_names"):
         GraphDataModule(train=GraphDataset(store, by=BY, split="train"), val=GraphDataset(other, by=BY, split="val"))
+
+
+def test_several_processes_get_a_dataloader_not_the_prefetch_thread(store):
+    dm = _datamodule(store, batch_size=2)
+    assert isinstance(dm.train_dataloader(), Prefetch)
+    dm.trainer = SimpleNamespace(world_size=2)  # Lightning shares data out only through a DataLoader's sampler
+    assert isinstance(dm.train_dataloader(), DataLoader)
 
 
 def test_prefetch_releases_its_thread_on_early_exit_and_forwards_errors():

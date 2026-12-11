@@ -1,22 +1,29 @@
+import importlib
 import subprocess
 import sys
 
 import pytest
 
-
-def _imports_cleanly(code: str) -> bool:
-    """Whether ``code`` runs with FutureWarnings turned into errors, in a fresh interpreter (imports are cached)."""
-    return (
-        subprocess.run([sys.executable, "-W", "error::FutureWarning", "-c", code], capture_output=True).returncode == 0
-    )
+DEPRECATED = ["geome.ann2data", "geome.iterables", "geome.transforms"]
 
 
 def test_importing_geome_does_not_warn():
-    assert _imports_cleanly("import geome; geome.GraphDataset, geome.GraphDataModule")
+    """No geome warning on import, in a fresh interpreter; dependencies may warn (torch does)."""
+    code = (
+        "import warnings\n"
+        "with warnings.catch_warnings(record=True) as caught:\n"
+        "    warnings.simplefilter('always')\n"
+        "    import geome\n"
+        "    geome.GraphDataset, geome.GraphDataModule\n"
+        "print([str(w.message) for w in caught if 'geome' in str(w.message)])\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "[]"
 
 
-@pytest.mark.parametrize(
-    "code", ["import geome.ann2data", "from geome import iterables", "import geome; geome.transforms"]
-)
-def test_the_ann2data_pipeline_is_deprecated(code):
-    assert not _imports_cleanly(code)
+@pytest.mark.parametrize("name", DEPRECATED)
+def test_the_ann2data_pipeline_is_deprecated(name, monkeypatch):
+    for module in [m for m in sys.modules if m == name or m.startswith(f"{name}.")]:
+        monkeypatch.delitem(sys.modules, module)  # imported again, so its warning runs again
+    with pytest.warns(FutureWarning, match=rf"{name} is deprecated"):
+        importlib.import_module(name)

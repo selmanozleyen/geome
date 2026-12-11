@@ -84,8 +84,9 @@ class GraphDataModule(pl.LightningDataModule):
     seed
         Seeds the per-epoch shuffle of train.
     prefetch
-        Batches loaded ahead on a background thread when
-        ``num_workers == 0``; 0 disables it.
+        Batches loaded ahead on a background thread when ``num_workers == 0``; 0 disables it. Not used when
+        the trainer runs more than one process: Lightning gives each a share of the data only through a
+        DataLoader's sampler.
     num_workers
         DataLoader worker processes; the default 0 uses the prefetch thread instead, which is faster
         for zarr-backed datasets.
@@ -143,7 +144,10 @@ class GraphDataModule(pl.LightningDataModule):
             num_workers=self.num_workers,
             pin_memory=self.pin_memory,
         )
-        return Prefetch(loader, self.prefetch) if self.num_workers == 0 and self.prefetch else loader
+        distributed = self.trainer is not None and self.trainer.world_size > 1
+        return (
+            Prefetch(loader, self.prefetch) if self.num_workers == 0 and self.prefetch and not distributed else loader
+        )
 
     def train_dataloader(self):
         """Train batches, shuffled per ``(seed, epoch)``."""

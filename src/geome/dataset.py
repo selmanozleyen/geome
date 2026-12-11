@@ -21,30 +21,45 @@ from zarr.storage import StoreLike
 
 from ._zarr import ZarrCSR, gather, read_runs, runs
 
-ZARRS = {"codec_pipeline.path": "zarrs.ZarrsCodecPipeline", "codec_pipeline.file_handle_cache_size": 32}
+_ZARRS = {"codec_pipeline.path": "zarrs.ZarrsCodecPipeline", "codec_pipeline.file_handle_cache_size": 32}
 """zarr settings a store's arrays are opened with: the zarrs (Rust) codec pipeline, which reads sharded stores
-much faster than zarr's default, and an open-file cache (no metadata round trip per shard read on Lustre). An
-array keeps the pipeline it was opened with, also when pickled to a worker, so no global zarr setting changes."""
+much faster than zarr's default (``file_handle_cache_size`` is for zarrs versions that keep files open between
+reads; others ignore it). An array keeps the pipeline it was opened with, also when pickled to a worker, so no
+global zarr setting changes."""
 
 Field = AdRef | LayerAcc | MultiAcc | GraphAcc | str
-"""An :mod:`anndata.acc` reference (``A.X``, ``A.layers["k"]``, ``A.obsm["k"]``) or its dotted string (``"layers.k"``)."""
+"""An :mod:`anndata.acc` reference (``A.X``, ``A.layers["k"]``, ``A.obsm["k"]``, ``A.obsp["k"]``, ``A.obs["c"]``)
+or its dotted string (``"layers.k"``). Where a field names one slot's entry (``y``, ``by``, ``edges``), a bare
+name is that entry (``"ct"`` for ``A.obs["ct"]``)."""
 
 
-def _key(field: Field) -> str:
-    """The key of a whole array in an AnnData and in its zarr store: ``"X"``, ``"layers/k"``, ``"obsm/k"``, ..."""
-    parts = A.to_json(A.resolve(field) if isinstance(field, str) else field)
-    if parts == ["layers", None]:
-        return "X"
+def _ref(field: Field, slot: str | None = None):
+    """``field`` as an :mod:`anndata.acc` reference; a bare name is an entry of ``slot``."""
+    if not isinstance(field, str):
+        return field
+    if slot is not None and field.split(".", 1)[0] not in A.ATTRS:  # a bare name, which may contain dots
+        return getattr(A, slot)[field]
+    return A.resolve(field)
+
+
+def _array(field: Field, slot: str | None = None, *, bare: bool = False) -> tuple[Field, str]:
+    """``(reference, key)`` of a whole array of ``slot`` (any slot if None).
+
+    The key is its path in a zarr store (``"X"``, ``"layers/k"``, ...). With ``bare``, a bare name is an entry
+    of ``slot``.
+    """
+    ref = _ref(field, slot if bare else None)
+    parts = A.to_json(ref)
     if len(parts) != 2:
         raise ValueError(f"{field!r} refers to part of an array ({parts}); a whole array is needed.")
-    return "/".join(parts)
+    if slot is not None and parts[0] != slot:
+        raise ValueError(f"expected an {slot} field, got {field!r}")
+    return ref, "X" if parts == ["layers", None] else "/".join(parts)
 
 
 def _obs_column(field: Field) -> str:
-    """An ``obs`` column name from a bare name (which may contain dots), ``A.obs["c"]`` or ``"obs.c"``."""
-    if isinstance(field, str) and field.split(".", 1)[0] not in A.ATTRS:
-        return field
-    slot, name = A.to_json(A.resolve(field) if isinstance(field, str) else field)[:2]
+    """An ``obs`` column name from a bare name, ``A.obs["c"]`` or ``"obs.c"``."""
+    slot, name = A.to_json(_ref(field, "obs"))[:2]
     if slot != "obs":
         raise ValueError(f"expected an obs column, got {field!r}")
     return name
@@ -80,12 +95,13 @@ class GraphDataset(PygDataset):
         zarr store, e.g. a read-only store over kerchunk references. In a store every graph must be one
         contiguous run of rows (rows sorted by ``by``), so that a graph is read as one slice per array.
     by
-        ``obs`` column, or columns, whose values define the graphs.
+        ``obs`` column, or columns, whose values define the graphs (names, ``A.obs["c"]`` or ``"obs.c"``).
     x
-        Node features: ``A.X``, ``A.layers["k"]`` or their dotted strings (``"X"``, ``"layers.k"``).
+        Node features: ``A.X``, ``A.layers["k"]`` or their dotted strings (``"X"``, ``"layers.k"``). Its width is
+        ``num_node_features``, the number of ``var_names``.
     y
-        Optional categorical ``obs`` column (``"ct"``, ``A.obs["ct"]`` or ``"obs.ct"``), one-hot over all of its categories, so
-        every split has the same columns.
+        Optional categorical ``obs`` column (``"ct"``, ``A.obs["ct"]`` or ``"obs.ct"``), one-hot over all of its
+        categories, so every split has the same columns. Every cell in a graph needs a value.
     extra
         ``{attribute: field}`` further per-cell arrays, e.g. ``{"emb": A.obsm["latent"]}``.
     split
@@ -93,24 +109,26 @@ class GraphDataset(PygDataset):
     split_key
         The ``by`` column holding the split, e.g. ``by=["split", "sample"]``.
     edges
-        The ``obsp`` matrix holding the graphs, built per graph: with no edge between graphs, e.g. squidpy's
-        ``spatial_neighbors_radius(adata, library_key=...)`` with a column naming each graph as the library.
+        The ``obsp`` matrix holding the graphs (``A.obsp["k"]``, ``"obsp.k"`` or the key), built per graph: with no
+        edge between graphs, e.g. squidpy's ``spatial_neighbors_radius(adata, library_key=...)`` with a column
+        naming each graph as the library.
     """
 
     def __init__(
         self,
         source: AnnData | str | os.PathLike | zarr.Group | StoreLike,
         *,
-        by: str | Sequence[str],
+        by: Field | Sequence[Field],
         x: Field = "X",
         y: Field | None = None,
         extra: Mapping[str, Field] | None = None,
         split: str | None = None,
-        split_key: str = "split",
-        edges: str = "spatial_connectivities",
+        split_key: Field = "split",
+        edges: Field = "spatial_connectivities",
     ):
         super().__init__(root=None)
-        by = [by] if isinstance(by, str) else list(by)
+        by = [_obs_column(c) for c in ([by] if isinstance(by, str | AdRef) else by)]
+        split_key = _obs_column(split_key)
         if split is not None and split_key not in by:
             raise ValueError(
                 f"split needs {split_key!r} among the by columns (e.g. by=[{split_key!r}, ...]); got {by}."
@@ -123,12 +141,21 @@ class GraphDataset(PygDataset):
             group = source if isinstance(source, zarr.Group) else zarr.open_group(source, mode="r")
             self.adata, self.store = None, group
             obs, var_names = read_elem(self.store["obs"]), read_elem(self.store["var"]).index
-        self.x_key, self.edges_key = _key(x), f"obsp/{edges}"
-        self.extra = {attr: _key(f) for attr, f in (extra or {}).items()}
-        with zarr.config.set(ZARRS):
-            self._elements = {key: self._element(key) for key in [self.x_key, self.edges_key, *self.extra.values()]}
+        x_ref, self.x_key = _array(x, "layers")
+        edges_ref, self.edges_key = _array(edges, "obsp", bare=True)
+        extra_refs = {attr: _array(f) for attr, f in (extra or {}).items()}
+        self.extra = {attr: key for attr, (_, key) in extra_refs.items()}
+        refs = {self.x_key: x_ref, self.edges_key: edges_ref, **{key: ref for ref, key in extra_refs.values()}}
+        with zarr.config.set(_ZARRS):
+            self._elements = {key: self._element(key, ref) for key, ref in refs.items()}
         keys, rows = graph_rows(obs, by)
-        keep = np.ones(len(rows), bool) if split is None else (keys[split_key].astype(str) == split).to_numpy()
+        if split is None:
+            keep = np.ones(len(rows), bool)
+        else:
+            values = keys[split_key].astype(str)
+            if split not in set(values):
+                raise ValueError(f"no graph has {split_key}={split!r}; the values are {sorted(set(values))}.")
+            keep = (values == split).to_numpy()
         self._rows = [r for r, k in zip(rows, keep, strict=True) if k]
         if self.store is not None and any(len(r) and r[-1] - r[0] + 1 != len(r) for r in self._rows):
             raise ValueError(
@@ -138,14 +165,17 @@ class GraphDataset(PygDataset):
         self.var_names = [str(v) for v in var_names]
         self.class_names = self._codes = None
         if y is not None:
-            column = obs[_obs_column(y)].astype("category")
+            name = _obs_column(y)
+            column = obs[name].astype("category")
             self.class_names = [str(c) for c in column.cat.categories]
             self._codes = column.cat.codes.to_numpy()
+            if (missing := int((self._codes[np.concatenate([np.empty(0, int), *self._rows])] < 0).sum())) > 0:
+                raise ValueError(f"y: {missing} cells in the graphs have no {name!r} value; drop or label them.")
 
-    def _element(self, path: str):
+    def _element(self, path: str, ref: Field):
         if self.store is None:
             try:
-                elem = A.from_json(["layers", None] if path == "X" else path.split("/")).get(self.adata)
+                elem = ref.get(self.adata)
             except KeyError:
                 elem = None
         else:
@@ -192,6 +222,10 @@ class GraphDataset(PygDataset):
         for key, elem, i in plan:
             if isinstance(elem, zarr.Array):
                 blocks = np.split(results[i], bounds)
+                if key.startswith("obsp/"):  # a dense graph: its own columns, as a sparse matrix
+                    blocks = [
+                        sp.csr_matrix(b[:, int(r[0]) : int(r[-1]) + 1]) for b, r in zip(blocks, ordered, strict=True)
+                    ]
             else:
                 data, indices = results[i], results[i + 1]
                 counts = np.split(elem.indptr[every + 1] - elem.indptr[every], bounds)
@@ -248,7 +282,9 @@ class GraphDataset(PygDataset):
         out = []
         for k, r in enumerate(rows):
             data = Data(
-                x=torch.from_numpy(_dense(blocks[self.x_key][k]).astype(np.float32, copy=False)),
+                x=torch.tensor(
+                    _dense(blocks[self.x_key][k]), dtype=torch.float32
+                ),  # a copy: never a view of the source
                 edge_index=from_scipy_sparse_matrix(blocks[self.edges_key][k])[0],
                 row=torch.from_numpy(r.astype(np.int64)),
             )
@@ -256,7 +292,7 @@ class GraphDataset(PygDataset):
                 codes = torch.from_numpy(self._codes[r].astype(np.int64))
                 data.y = torch.nn.functional.one_hot(codes, len(self.class_names)).float()
             for attr, key in self.extra.items():
-                data[attr] = torch.from_numpy(_dense(blocks[key][k]))
+                data[attr] = torch.tensor(_dense(blocks[key][k]))
             out.append(data)
         return out
 
