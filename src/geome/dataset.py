@@ -11,6 +11,7 @@ import scipy.sparse as sp
 import torch
 import zarr
 from anndata import AnnData
+from anndata.abc import CSRDataset
 from anndata.acc import A, AdRef, GraphAcc, LayerAcc, MultiAcc
 from anndata.io import read_elem
 from torch_geometric.data import Data
@@ -31,6 +32,15 @@ Field = AdRef | LayerAcc | MultiAcc | GraphAcc | str
 """An :mod:`anndata.acc` reference (``A.X``, ``A.layers["k"]``, ``A.obsm["k"]``, ``A.obsp["k"]``, ``A.obs["c"]``)
 or its dotted string (``"layers.k"``). Where a field names one slot's entry (``y``, ``by``, ``edges``), a bare
 name is that entry (``"ct"`` for ``A.obs["ct"]``)."""
+
+
+def _on_zarr(elem):
+    """``elem`` reopened with :data:`_ZARRS` for batched reads if a backed AnnData holds it in zarr, else as it is."""
+    if isinstance(elem, zarr.Array):
+        return zarr.open_array(elem.store, path=elem.path, mode="r")
+    if isinstance(elem, CSRDataset) and isinstance(elem.group, zarr.Group):
+        return ZarrCSR(zarr.open_group(elem.group.store, path=elem.group.path, mode="r"))
+    return elem
 
 
 def _ref(field: Field, slot: str | None = None):
@@ -93,7 +103,8 @@ class GraphDataset(PygDataset):
     source
         An AnnData (in memory, backed or lazy), or a zarr AnnData store: its path, a :class:`zarr.Group`, or any
         zarr store, e.g. a read-only store over kerchunk references. In a store every graph must be one
-        contiguous run of rows (rows sorted by ``by``), so that a graph is read as one slice per array.
+        contiguous run of rows (rows sorted by ``by``), so that a graph is read as one slice per array. A backed
+        AnnData's arrays in zarr are read as a store's are when its graphs are contiguous runs too.
     by
         ``obs`` column, or columns, whose values define the graphs (names, ``A.obs["c"]`` or ``"obs.c"``).
     x
@@ -157,11 +168,15 @@ class GraphDataset(PygDataset):
                 raise ValueError(f"no graph has {split_key}={split!r}; the values are {sorted(set(values))}.")
             keep = (values == split).to_numpy()
         self._rows = [r for r, k in zip(rows, keep, strict=True) if k]
-        if self.store is not None and any(len(r) and r[-1] - r[0] + 1 != len(r) for r in self._rows):
+        contiguous = all(len(r) == 0 or r[-1] - r[0] + 1 == len(r) for r in self._rows)
+        if self.store is not None and not contiguous:
             raise ValueError(
                 f"{source} is not ordered by {by}: a graph's rows are not contiguous, so it cannot be read as "
                 "a slice. Write the store with its rows sorted by those columns."
             )
+        if self.store is None and contiguous:  # a backed AnnData's zarr arrays are read as a store's are
+            with zarr.config.set(_ZARRS):
+                self._elements = {key: _on_zarr(elem) for key, elem in self._elements.items()}
         self.var_names = [str(v) for v in var_names]
         self.class_names = self._codes = None
         if y is not None:
@@ -197,12 +212,15 @@ class GraphDataset(PygDataset):
     def _read_batch(self, rows: list[np.ndarray]) -> dict[str, list]:
         """For each array, one block per graph in ``rows``.
 
-        From a store every array is read once for the whole batch: the graphs' row ranges, merged where they
-        touch, as one selection, and all arrays' selections awaited together. In memory, one slice per graph.
+        Every array in zarr (a store's, or a backed AnnData's whose graphs are contiguous) is read once for the
+        whole batch: the graphs' row ranges, merged where they touch, as one selection, and all arrays' selections
+        awaited together. Others, one slice per graph.
         """
         keys = [self.x_key, self.edges_key, *self.extra.values()]
-        if self.store is None:
-            return {key: [self._read(key, r) for r in rows] for key in keys}
+        out = {key: [self._read(key, r) for r in rows] for key in keys if not self._batched(key)}
+        keys = [key for key in keys if self._batched(key)]
+        if len(keys) == 0:
+            return out
         order = np.argsort([int(r[0]) for r in rows], kind="stable")  # read in store order
         ordered = [rows[i] for i in order]
         merged = runs(np.asarray([int(r[0]) for r in ordered]), np.asarray([int(r[-1]) + 1 for r in ordered]))
@@ -218,7 +236,6 @@ class GraphDataset(PygDataset):
                 nnz = [(int(elem.indptr[a]), int(elem.indptr[b])) for a, b in merged]
                 coroutines += [read_runs(elem.data, nnz, 0), read_runs(elem.indices, nnz, 0)]
         results = sync(gather(coroutines))
-        out = {}
         for key, elem, i in plan:
             if isinstance(elem, zarr.Array):
                 blocks = np.split(results[i], bounds)
@@ -240,6 +257,9 @@ class GraphDataset(PygDataset):
             for j, i_row in enumerate(order):
                 out[key][i_row] = blocks[j]
         return out
+
+    def _batched(self, key: str) -> bool:
+        return isinstance(self._elements[key], zarr.Array | ZarrCSR)
 
     def _read(self, path: str, rows: np.ndarray):
         elem = self._elements[path]

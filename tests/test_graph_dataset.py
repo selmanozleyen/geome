@@ -240,6 +240,28 @@ def test_a_batch_reads_the_same_graphs_as_one_at_a_time(store):
     _assert_same([single[3], single[1]], view.__getitems__([0, 1]))
 
 
+def test_a_backed_anndata_in_zarr_is_read_like_its_store(store):
+    """X, a graph and an obsm array backed in zarr (as annchain-anndata's load and sort give them): batched reads
+    through zarrs, the same graphs as from the store."""
+    g, mem = zarr.open_group(store, mode="r"), ad.read_zarr(store)
+    backed = ad.AnnData(
+        X=ad.io.sparse_dataset(g["X"]),
+        obs=mem.obs,
+        var=mem.var,
+        obsm={"latent": g["obsm/latent"]},
+        obsp={"spatial_connectivities": ad.io.sparse_dataset(g["obsp/spatial_connectivities"])},
+    )
+    kwargs = {"by": BY, "y": "ct", "extra": {"emb": A.obsm["latent"]}}
+    dataset = GraphDataset(backed, **kwargs)
+
+    assert all(dataset._batched(key) for key in dataset._elements)
+    for elem in dataset._elements.values():
+        arrays = [elem] if isinstance(elem, zarr.Array) else [elem.data, elem.indices]
+        assert all(type(a._async_array.codec_pipeline).__name__ == "ZarrsCodecPipeline" for a in arrays)
+    single = _items(GraphDataset(store, **kwargs))
+    _assert_same([single[i] for i in [4, 0, 2]], dataset.__getitems__([4, 0, 2]), (*KEYS, "emb"))
+
+
 def test_store_arrays_are_read_through_zarrs(store):
     dataset = GraphDataset(store, by=BY, y="ct")
 
