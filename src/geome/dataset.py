@@ -22,11 +22,10 @@ from zarr.storage import StoreLike
 
 from ._zarr import ZarrCSR, gather, read_runs, runs
 
-_ZARRS = {"codec_pipeline.path": "zarrs.ZarrsCodecPipeline", "codec_pipeline.file_handle_cache_size": 32}
-"""zarr settings a store's arrays are opened with: the zarrs (Rust) codec pipeline, which reads sharded stores
-much faster than zarr's default (``file_handle_cache_size`` is for zarrs versions that keep files open between
-reads; others ignore it). An array keeps the pipeline it was opened with, also when pickled to a worker, so no
-global zarr setting changes."""
+_ZARRS = {"codec_pipeline.path": "zarrs.ZarrsCodecPipeline"}
+"""The zarr setting a store's arrays are opened with: the zarrs (Rust) codec pipeline, which reads sharded stores
+much faster than zarr's default. Every other setting is the caller's. An array keeps the pipeline it was opened
+with, also when pickled to a worker, so no global zarr setting changes."""
 
 Field = AdRef | LayerAcc | MultiAcc | GraphAcc | str
 """An :mod:`anndata.acc` reference (``A.X``, ``A.layers["k"]``, ``A.obsm["k"]``, ``A.obsp["k"]``, ``A.obs["c"]``)
@@ -154,7 +153,9 @@ class GraphDataset(PygDataset):
         An AnnData (in memory, backed or lazy), or a zarr AnnData store: its path, a :class:`zarr.Group`, or any
         zarr store, e.g. a read-only store over kerchunk references. In a store every graph must be one
         contiguous run of rows (rows sorted by ``by``), so that a graph is read as one slice per array. A backed
-        AnnData's arrays in zarr are read as a store's are when its graphs are contiguous runs too.
+        AnnData's arrays in zarr are read as a store's are when its graphs are contiguous runs too. These arrays
+        keep the zarr settings in effect when the dataset is made, e.g. zarrs' file handle cache:
+        ``with zarr.config.set({"codec_pipeline.file_handle_cache_size": 64}): GraphDataset(...)``.
     by
         ``obs`` column, or columns, whose values define the graphs (names, ``A.obs["c"]`` or ``"obs.c"``).
     x

@@ -43,7 +43,8 @@ and this project adheres to [Semantic Versioning][].
     Graphs carry `x`, `edge_index` (from `edges`, sparse or dense), `row` (the cells' row positions in
     `source`), a one-hot `y` over all of the column's categories, and the `node_attrs`, all copies of the
     source's data. From a store, a batch of graphs is read in one zarr selection per array, through the zarrs
-    codec pipeline. A `split` no graph has raises, and so does a graph cell without a value in `y` or in a
+    codec pipeline, with the zarr settings in effect when the dataset is made (e.g. `zarr.config.set` of
+    `codec_pipeline.file_handle_cache_size` around it). A `split` no graph has raises, and so does a graph cell without a value in `y` or in a
     `node_attrs` obs column (a missing category or a NaN).
 -   `GraphDataModule(train=, val=, test=, predict=, batch_size=, seed=, prefetch=, num_workers=, pin_memory=)`:
     train shuffled by `(seed, epoch)`, batches loaded on a prefetch thread (not when the trainer runs several

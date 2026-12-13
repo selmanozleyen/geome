@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 import torch
 import zarr
+import zarrs.pipeline
 from anndata.acc import A
 from anndata.experimental import read_lazy
 from lightning.fabric.utilities.data import _set_sampler_epoch
@@ -286,6 +287,21 @@ def test_prefetch_releases_its_thread_on_early_exit_and_forwards_errors():
 
     with pytest.raises(ValueError, match="boom"):
         list(Prefetch(broken()))
+
+
+def test_zarr_settings_around_the_constructor_reach_the_arrays_it_opens(store, monkeypatch):
+    seen = []
+    impl = zarrs.pipeline.get_codec_pipeline_impl
+
+    def spy(*args, **kwargs):  # zarrs reads its options from zarr's config when an array is opened
+        seen.append((zarr.config.get("codec_pipeline.path"), zarr.config.get("codec_pipeline.file_handle_cache_size")))
+        return impl(*args, **kwargs)
+
+    monkeypatch.setattr(zarrs.pipeline, "get_codec_pipeline_impl", spy)
+    with zarr.config.set({"codec_pipeline.file_handle_cache_size": 64}):
+        GraphDataset(store, by=BY)
+    assert len(seen) > 0
+    assert set(seen) == {("zarrs.ZarrsCodecPipeline", 64)}
 
 
 def test_a_batch_reads_the_same_graphs_as_one_at_a_time(store):
