@@ -45,10 +45,10 @@ and this project adheres to [Semantic Versioning][].
     source's data. From a store, a batch of graphs is read in one zarr selection per array, through the zarrs
     codec pipeline. A `split` no graph has raises, and so does a graph cell without a value in `y` or in a
     `node_attrs` obs column (a missing category or a NaN).
--   `GraphDataModule(train=, val=, test=, predict=, batch_size=, item_transform=, seed=, prefetch=, num_workers=,
-    pin_memory=)`: train shuffled by `(seed, epoch)`, `item_transform(data, *, idx, epoch, split)` per graph,
-    batches loaded on a prefetch thread (not when the trainer runs several processes, which share the data out
-    through a DataLoader's sampler); `item_generator` gives the per-item random generator. Datasets with different
+-   `GraphDataModule(train=, val=, test=, predict=, batch_size=, seed=, prefetch=, num_workers=, pin_memory=)`:
+    train shuffled by `(seed, epoch)`, batches loaded on a prefetch thread (not when the trainer runs several
+    processes, which share the data out through a DataLoader's sampler). Per-graph randomness such as masking
+    belongs in the model, e.g. `LightningModule.on_after_batch_transfer`, on the device. Datasets with different
     `var_names`, `class_names` or `node_attr_names` are refused. `graph_rows(obs, by)` gives each graph's rows.
 -   Basic tool, preprocessing and plotting functions
 

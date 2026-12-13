@@ -2,10 +2,10 @@
 
 from importlib import import_module
 
-from .datamodule import GraphDataModule, item_generator
+from .datamodule import GraphDataModule
 from .dataset import GraphDataset, graph_rows
 
-__all__ = ["GraphDataModule", "GraphDataset", "graph_rows", "item_generator"]
+__all__ = ["GraphDataModule", "GraphDataset", "graph_rows"]
 
 _DEPRECATED = {"ann2data", "iterables", "transforms"}
 

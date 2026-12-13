@@ -12,7 +12,7 @@ from anndata.experimental import read_lazy
 from lightning.fabric.utilities.data import _set_sampler_epoch
 from torch_geometric.loader import DataLoader
 
-from geome import GraphDataModule, GraphDataset, item_generator
+from geome import GraphDataModule, GraphDataset
 from geome._prefetch import Prefetch
 
 BY = ["split", "sample"]
@@ -224,33 +224,29 @@ def _datamodule(path, **kwargs):
     return GraphDataModule(**ds, predict=GraphDataset(path, by=BY, y="ct"), **kwargs)
 
 
-def test_datamodule_hands_idx_epoch_and_split_to_the_item_transform(store):
-    seen = []
+def test_each_loader_batches_its_splits_graphs_and_only_train_is_shuffled(store):
+    dm = _datamodule(store, batch_size=2)
 
-    def item_transform(data, *, idx, epoch, split):
-        seen.append((split, epoch))
-        data.noise = torch.rand(1, generator=item_generator(0, idx, epoch if split == "train" else None))
-        return data
+    def first_rows(loader):
+        return [int(b.row[p]) for b in loader for p in b.ptr[:-1]]
 
-    dm = _datamodule(store, batch_size=2, item_transform=item_transform)
-    val = [b.noise for b in dm.val_dataloader()]
-    assert sum(b.num_graphs for b in dm.train_dataloader()) == 3
-    assert sum(b.num_graphs for b in dm.predict_dataloader()) == 5
-    loader = dm.train_dataloader()
-    _set_sampler_epoch(loader, 3)  # what Lightning's fit loop does before every epoch
-    list(loader)
-    assert ("train", 3) in seen and {s for s, _ in seen} == {"train", "val", "predict"}
-    assert [b.noise for b in dm.val_dataloader()][0].tolist() == val[0].tolist()
+    for name in ("val", "test", "predict"):
+        loader = getattr(dm, f"{name}_dataloader")()
+        assert first_rows(loader) == [int(g.row[0]) for g in _items(dm.datasets[name])]
+    assert sorted(first_rows(dm.train_dataloader())) == sorted(int(g.row[0]) for g in _items(dm.datasets["train"]))
 
 
 def test_train_shuffle_depends_on_seed_and_epoch_only(store):
     def order(epoch, seed=0):
-        dm = _datamodule(store, seed=seed)
-        dm.set_epoch(epoch)
-        return [int(b.row[0]) for b in dm.train_dataloader()]
+        loader = _datamodule(store, seed=seed).train_dataloader()
+        _set_sampler_epoch(loader, epoch)  # what Lightning's fit loop does before every epoch
+        return [int(b.row[0]) for b in loader]
 
     assert order(0) == order(0) and order(5, seed=1) == order(5, seed=1)
     assert len({tuple(order(e)) for e in range(6)}) > 1
+    dm = _datamodule(store)
+    dm.set_epoch(5)
+    assert [int(b.row[0]) for b in dm.train_dataloader()] == order(5)
 
 
 def test_datamodule_rejects_splits_with_different_genes(adata, store):
