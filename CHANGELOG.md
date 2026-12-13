@@ -31,20 +31,25 @@ and this project adheres to [Semantic Versioning][].
 
 ### Added
 
--   `GraphDataset(source, by=, x=, y=, extra=, split=, split_key=, edges=)`: one PyG graph per value of the `by`
+-   `GraphDataset(source, by=, x=, y=, node_attrs=, split=, split_key=, edges=)`: one PyG graph per value of the `by`
     columns of `obs`, from an AnnData (in memory, backed or lazy) or a zarr store (a path, a `zarr.Group` or any
-    zarr store) whose rows are sorted by `by`. Every field (`by`, `x`, `y`, `extra`, `split_key`, `edges`) is an
+    zarr store) whose rows are sorted by `by`. Every field (`by`, `x`, `y`, `node_attrs`, `split_key`, `edges`) is an
     `anndata.acc` reference (`A.X`, `A.layers["k"]`, `A.obsm["k"]`, `A.obsp["k"]`, `A.obs["c"]`) or its dotted
     string; `by`, `y`, `split_key` and `edges` also take a bare column or key name. `x` must be X or a layer.
+    A `node_attrs` entry is X, a layer or an obsm entry, or obs columns (one, or a list such as
+    `A.obs[["age", "dose"]]`) stacked in that order as float32 columns. A numeric column is one column; any other
+    column is one-hot over all of its categories. A list holds obs columns only, and `node_attr_names` names the
+    columns. The names a graph has already (`x`, `y`, `edge_index`, `row`, `batch`, `ptr`) are refused.
     Graphs carry `x`, `edge_index` (from `edges`, sparse or dense), `row` (the cells' row positions in
-    `source`), a one-hot `y` over all of the column's categories, and the `extra` arrays, all copies of the
+    `source`), a one-hot `y` over all of the column's categories, and the `node_attrs`, all copies of the
     source's data. From a store, a batch of graphs is read in one zarr selection per array, through the zarrs
-    codec pipeline. A `split` no graph has, or a graph cell without a `y` value, raises.
+    codec pipeline. A `split` no graph has raises, and so does a graph cell without a value in `y` or in a
+    `node_attrs` obs column (a missing category or a NaN).
 -   `GraphDataModule(train=, val=, test=, predict=, batch_size=, item_transform=, seed=, prefetch=, num_workers=,
     pin_memory=)`: train shuffled by `(seed, epoch)`, `item_transform(data, *, idx, epoch, split)` per graph,
     batches loaded on a prefetch thread (not when the trainer runs several processes, which share the data out
-    through a DataLoader's sampler); `item_generator` gives the per-item random generator. `graph_rows(obs, by)`
-    gives each graph's rows.
+    through a DataLoader's sampler); `item_generator` gives the per-item random generator. Datasets with different
+    `var_names`, `class_names` or `node_attr_names` are refused. `graph_rows(obs, by)` gives each graph's rows.
 -   Basic tool, preprocessing and plotting functions
 
 ### Deprecated

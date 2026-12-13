@@ -116,13 +116,14 @@ class GraphDataModule(pl.LightningDataModule):
         }
         if not self.datasets:
             raise ValueError("pass at least one dataset.")
-        for attr in ("var_names", "class_names"):
+        for attr in ("var_names", "class_names", "node_attr_names"):
             values = {
                 name: getattr(ds, attr) for name, ds in self.datasets.items() if getattr(ds, attr, None) is not None
             }
             first = next(iter(values.items()), None)
             for name, value in values.items():
-                if not np.array_equal(np.asarray(value), np.asarray(first[1])):
+                same = value == first[1] if isinstance(value, dict) else np.array_equal(value, first[1])
+                if not same:
                     raise ValueError(f"{name} and {first[0]} datasets have different {attr}.")
         self._items = {name: _Items(ds, item_transform, name) for name, ds in self.datasets.items()}
         self._samplers = {name: _EpochSampler(items, name == "train", seed) for name, items in self._items.items()}

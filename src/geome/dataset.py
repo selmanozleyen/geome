@@ -30,8 +30,8 @@ global zarr setting changes."""
 
 Field = AdRef | LayerAcc | MultiAcc | GraphAcc | str
 """An :mod:`anndata.acc` reference (``A.X``, ``A.layers["k"]``, ``A.obsm["k"]``, ``A.obsp["k"]``, ``A.obs["c"]``)
-or its dotted string (``"layers.k"``). Where a field names one slot's entry (``y``, ``by``, ``edges``), a bare
-name is that entry (``"ct"`` for ``A.obs["ct"]``)."""
+or its dotted string (``"layers.k"``). Where a field names one slot's entry (``y``, ``by``, ``edges``, the items
+of a ``node_attrs`` list), a bare name is that entry (``"ct"`` for ``A.obs["ct"]``)."""
 
 
 def _on_zarr(elem):
@@ -75,6 +75,56 @@ def _obs_column(field: Field) -> str:
     return name
 
 
+_OWN = frozenset({"x", "y", "edge_index", "row", "batch", "ptr"})
+"""Attributes a graph has already, or that PyG adds to a batch of graphs."""
+
+
+def _node_attrs(
+    node_attrs: Mapping[str, Field | Sequence[Field]],
+) -> tuple[dict[str, list[str]], dict[str, tuple[Field, str]]]:
+    """``(columns, arrays)``: per attribute, its obs columns in order, or ``(reference, key)`` of its whole array.
+
+    A list holds obs columns only, so an attribute is never stacked from several arrays.
+    """
+    columns, arrays = {}, {}
+    for attr, field in node_attrs.items():
+        if attr in _OWN:
+            raise ValueError(f"node_attrs: {attr!r} is an attribute every graph has; pick another name.")
+        if isinstance(field, list | tuple):
+            try:
+                columns[attr] = [_obs_column(f) for f in field]
+            except ValueError:
+                raise ValueError(
+                    f"node_attrs[{attr!r}]: a list holds obs columns only, got {field!r}; "
+                    "give any other array an attribute of its own."
+                ) from None
+            if len(columns[attr]) == 0:
+                raise ValueError(f"node_attrs[{attr!r}] is an empty list.")
+        elif A.to_json(_ref(field))[0] == "obs":
+            columns[attr] = [_obs_column(field)]
+        else:
+            ref, key = _array(field)
+            if key.split("/")[0] not in ("X", "layers", "obsm"):
+                raise ValueError(f"node_attrs[{attr!r}] takes X, a layer, an obsm entry or obs columns, got {field!r}.")
+            arrays[attr] = ref, key
+    return columns, arrays
+
+
+def _obs_column_values(obs: pd.DataFrame, attr: str, name: str) -> tuple[np.ndarray, list[str] | None]:
+    """``(float32 values, None)`` of a numeric column, or ``(codes, categories)`` of any other, made categorical."""
+    if name not in obs.columns:
+        raise KeyError(f"node_attrs[{attr!r}]: obs has no column {name!r}.")
+    column = obs[name]
+    if pd.api.types.is_numeric_dtype(column):  # False for a categorical column, also of numbers
+        return column.to_numpy(np.float32, na_value=np.nan), None
+    column = column.astype("category")
+    return column.cat.codes.to_numpy(), [str(c) for c in column.cat.categories]
+
+
+def _one_hot(codes: np.ndarray, n: int) -> torch.Tensor:
+    return torch.nn.functional.one_hot(torch.from_numpy(codes.astype(np.int64)), n).float()
+
+
 def _dense(block) -> np.ndarray:
     return np.asarray(block.toarray() if sp.issparse(block) else block)
 
@@ -96,7 +146,7 @@ class GraphDataset(PygDataset):
 
     Each graph has ``x`` (``[N, G]`` float32), ``edge_index`` from the graph's block of ``obsp[edges]``,
     ``row`` (the cells' row positions in ``source``), a one-hot ``y`` if ``y`` is given, and one attribute per
-    ``extra`` entry.
+    ``node_attrs`` entry.
 
     Parameters
     ----------
@@ -113,8 +163,12 @@ class GraphDataset(PygDataset):
     y
         Optional categorical ``obs`` column (``"ct"``, ``A.obs["ct"]`` or ``"obs.ct"``), one-hot over all of its
         categories, so every split has the same columns. Every cell in a graph needs a value.
-    extra
-        ``{attribute: field}`` further per-cell arrays, e.g. ``{"emb": A.obsm["latent"]}``.
+    node_attrs
+        ``{attribute: field}`` further per-cell attributes. A field is a whole array (X, a layer, an obsm entry such
+        as ``A.obsm["latent"]``), or obs columns: one, or a list (``A.obs[["age", "dose"]]``, ``["age", "dose"]``)
+        stacked as ``[N, width]`` float32 columns in that order. A numeric column is one column; any other is one-hot
+        over all of its categories (made categorical, as ``y`` is). A list holds obs columns only. Every cell in a
+        graph needs a value in each of these columns. ``node_attr_names`` names the columns.
     split
         Keep only the graphs whose ``split_key`` value is ``split`` (e.g. ``"train"``). None keeps all.
     split_key
@@ -132,7 +186,7 @@ class GraphDataset(PygDataset):
         by: Field | Sequence[Field],
         x: Field = "X",
         y: Field | None = None,
-        extra: Mapping[str, Field] | None = None,
+        node_attrs: Mapping[str, Field | Sequence[Field]] | None = None,
         split: str | None = None,
         split_key: Field = "split",
         edges: Field = "spatial_connectivities",
@@ -154,9 +208,18 @@ class GraphDataset(PygDataset):
             obs, var_names = read_elem(self.store["obs"]), read_elem(self.store["var"]).index
         x_ref, self.x_key = _array(x, "layers")
         edges_ref, self.edges_key = _array(edges, "obsp", bare=True)
-        extra_refs = {attr: _array(f) for attr, f in (extra or {}).items()}
-        self.extra = {attr: key for attr, (_, key) in extra_refs.items()}
-        refs = {self.x_key: x_ref, self.edges_key: edges_ref, **{key: ref for ref, key in extra_refs.values()}}
+        columns, arrays = _node_attrs(node_attrs or {})
+        self._arrays = {attr: key for attr, (_, key) in arrays.items()}
+        self._columns = {
+            attr: [_obs_column_values(obs, attr, name) for name in names] for attr, names in columns.items()
+        }
+        self.node_attr_names = {
+            attr: [n for name, (_, cats) in zip(names, self._columns[attr], strict=True)
+                   for n in ([name] if cats is None else [f"{name}={c}" for c in cats])]
+            for attr, names in columns.items()
+        }  # fmt: skip
+        """Per attribute made of obs columns, its columns' names: ``"age"``, or ``"ct=B"`` for a one-hot column."""
+        refs = {self.x_key: x_ref, self.edges_key: edges_ref, **{key: ref for ref, key in arrays.values()}}
         with zarr.config.set(_ZARRS):
             self._elements = {key: self._element(key, ref) for key, ref in refs.items()}
         keys, rows = graph_rows(obs, by)
@@ -179,13 +242,21 @@ class GraphDataset(PygDataset):
                 self._elements = {key: _on_zarr(elem) for key, elem in self._elements.items()}
         self.var_names = [str(v) for v in var_names]
         self.class_names = self._codes = None
+        values = [  # (what, column, values or codes, categories): each needs a value in every graph cell
+            (f"node_attrs[{attr!r}]", name, *part)
+            for attr, names in columns.items()
+            for name, part in zip(names, self._columns[attr], strict=True)
+        ]
         if y is not None:
             name = _obs_column(y)
             column = obs[name].astype("category")
             self.class_names = [str(c) for c in column.cat.categories]
             self._codes = column.cat.codes.to_numpy()
-            if (missing := int((self._codes[np.concatenate([np.empty(0, int), *self._rows])] < 0).sum())) > 0:
-                raise ValueError(f"y: {missing} cells in the graphs have no {name!r} value; drop or label them.")
+            values.insert(0, ("y", name, self._codes, self.class_names))
+        in_graphs = np.concatenate([np.empty(0, int), *self._rows])
+        for what, name, a, cats in values:
+            if (missing := int((np.isnan(a[in_graphs]) if cats is None else a[in_graphs] < 0).sum())) > 0:
+                raise ValueError(f"{what}: {missing} cells in the graphs have no {name!r} value; drop or label them.")
 
     def _element(self, path: str, ref: Field):
         if self.store is None:
@@ -216,7 +287,7 @@ class GraphDataset(PygDataset):
         whole batch: the graphs' row ranges, merged where they touch, as one selection, and all arrays' selections
         awaited together. Others, one slice per graph.
         """
-        keys = [self.x_key, self.edges_key, *self.extra.values()]
+        keys = [self.x_key, self.edges_key, *self._arrays.values()]
         out = {key: [self._read(key, r) for r in rows] for key in keys if not self._batched(key)}
         keys = [key for key in keys if self._batched(key)]
         if len(keys) == 0:
@@ -309,10 +380,17 @@ class GraphDataset(PygDataset):
                 row=torch.from_numpy(r.astype(np.int64)),
             )
             if self._codes is not None:
-                codes = torch.from_numpy(self._codes[r].astype(np.int64))
-                data.y = torch.nn.functional.one_hot(codes, len(self.class_names)).float()
-            for attr, key in self.extra.items():
+                data.y = _one_hot(self._codes[r], len(self.class_names))
+            for attr, key in self._arrays.items():
                 data[attr] = torch.tensor(_dense(blocks[key][k]))
+            for attr, parts in self._columns.items():
+                data[attr] = torch.cat(
+                    [
+                        torch.from_numpy(a[r]).unsqueeze(1) if cats is None else _one_hot(a[r], len(cats))
+                        for a, cats in parts
+                    ],
+                    dim=1,
+                )
             out.append(data)
         return out
 
