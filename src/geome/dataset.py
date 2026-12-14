@@ -14,7 +14,7 @@ import zarr
 from anndata import AnnData
 from anndata.abc import CSRDataset
 from anndata.acc import A, AdRef, GraphAcc, LayerAcc, MultiAcc
-from anndata.io import read_elem
+from anndata_utils import read_anndata
 from torch_geometric.data import Data
 from torch_geometric.data import Dataset as PygDataset
 from torch_geometric.utils import from_scipy_sparse_matrix
@@ -148,6 +148,13 @@ def _dense(block) -> np.ndarray:
     return np.asarray(block.toarray() if sp.issparse(block) else block)
 
 
+def _hint(path: str) -> str:
+    """What to do about a missing array at ``path``: for an obsp graph, how to build it."""
+    return (
+        " Build it per graph, e.g. sq.gr.spatial_neighbors_radius(adata, library_key=...)." if "obsp/" in path else ""
+    )
+
+
 def graph_rows(obs: pd.DataFrame, by: Sequence[str]) -> tuple[pd.DataFrame, list[np.ndarray]]:
     """``(keys, rows)``: one graph per value (combination) of ``by``, in category order.
 
@@ -171,8 +178,9 @@ class GraphDataset(PygDataset):
     ----------
     source
         An AnnData (in memory, backed or lazy), or a zarr AnnData store: its path, a :class:`zarr.Group`, or any
-        zarr store. In a store every graph must be one contiguous run of rows (rows sorted by ``by``), so that a
-        graph is read as one slice per array. A backed AnnData's arrays in zarr are read as a store's are when its
+        zarr store. Of a store, only the fields used are read, with :func:`anndata_utils.read_anndata`, and its
+        arrays stay in the store. In a store every graph must be one contiguous run of rows (rows sorted by
+        ``by``), so that a graph is read as one slice per array. A backed AnnData's arrays in zarr are read as a store's are when its
         graphs are contiguous runs too. These arrays keep the zarr settings in effect when the dataset is made,
         e.g. zarrs' file handle cache:
         ``with zarr.config.set({"codec_pipeline.file_handle_cache_size": 64}): GraphDataset(...)``.
@@ -219,17 +227,25 @@ class GraphDataset(PygDataset):
             raise ValueError(
                 f"split needs {split_key!r} among the by columns (e.g. by=[{split_key!r}, ...]); got {by}."
             )
-        if isinstance(source, AnnData):
-            self.adata, self.store = source, None
-            obs, var_names = source.obs, source.var_names
-            obs = obs.to_memory() if hasattr(obs, "to_memory") else obs  # anndata's read_lazy: xarray-backed obs
-        else:
-            group = source if isinstance(source, zarr.Group) else zarr.open_group(source, mode="r")
-            self.adata, self.store = None, group
-            obs, var_names = read_elem(self.store["obs"]), read_elem(self.store["var"]).index
         x_ref, self.x_key = _array(x, "layers")
         edges_ref, self.edges_key = _array(edges, "obsp", bare=True)
         columns, arrays = _node_attrs(node_attrs or {})
+        from_store = not isinstance(source, AnnData)
+        if from_store:  # only the fields used, its arrays left in the store
+            obs_columns = [
+                *by,
+                *([_obs_column(y)] if y is not None else []),
+                *(c for cs in columns.values() for c in cs),
+            ]
+            fields = [x_ref, edges_ref, *(ref for ref, _ in arrays.values()), *(A.obs[c] for c in obs_columns)]
+            try:
+                with zarr.config.set(_ZARRS):
+                    source = read_anndata(source, fields=fields, backed_fields=True, ignore_obs_names=True)
+            except KeyError as e:
+                raise KeyError(f"{e.args[0]}{_hint(self.edges_key)}") from None
+        self.adata = source
+        obs, var_names = source.obs, source.var_names
+        obs = obs.to_memory() if hasattr(obs, "to_memory") else obs  # anndata's read_lazy: xarray-backed obs
         self._arrays = {attr: key for attr, (_, key) in arrays.items()}
         self._columns = {
             attr: [_obs_column_values(obs, attr, name) for name in names] for attr, names in columns.items()
@@ -241,8 +257,7 @@ class GraphDataset(PygDataset):
         }  # fmt: skip
         """Per attribute made of obs columns, its columns' names: ``"age"``, or ``"ct=B"`` for a one-hot column."""
         refs = {self.x_key: x_ref, self.edges_key: edges_ref, **{key: ref for ref, key in arrays.values()}}
-        with zarr.config.set(_ZARRS):
-            self._elements = {key: self._element(key, ref) for key, ref in refs.items()}
+        self._elements = {key: self._element(key, ref) for key, ref in refs.items()}
         keys, rows = graph_rows(obs, by)
         if split is None:
             keep = np.ones(len(rows), bool)
@@ -253,12 +268,12 @@ class GraphDataset(PygDataset):
             keep = (values == split).to_numpy()
         self._rows = [r for r, k in zip(rows, keep, strict=True) if k]
         contiguous = all(len(r) == 0 or r[-1] - r[0] + 1 == len(r) for r in self._rows)
-        if self.store is not None and not contiguous:
+        if from_store and not contiguous:
             raise ValueError(
                 f"{source} is not ordered by {by}: a graph's rows are not contiguous, so it cannot be read as "
                 "a slice. Write the store with its rows sorted by those columns."
             )
-        if self.store is None and contiguous:  # a backed AnnData's zarr arrays are read as a store's are
+        if contiguous:  # arrays backed in zarr, a store's or a backed AnnData's, are read in batches
             with zarr.config.set(_ZARRS):
                 self._elements = {key: _on_zarr(elem) for key, elem in self._elements.items()}
         self.var_names = [str(v) for v in var_names]
@@ -280,26 +295,10 @@ class GraphDataset(PygDataset):
                 raise ValueError(f"{what}: {missing} cells in the graphs have no {name!r} value; drop or label them.")
 
     def _element(self, path: str, ref: Field):
-        if self.store is None:
-            try:
-                elem = ref.get(self.adata)
-            except KeyError:
-                elem = None
-        else:
-            elem = self.store[path] if path in self.store else None
-            encoding = None if elem is None else elem.attrs.get("encoding-type")
-            if encoding == "csr_matrix":
-                elem = ZarrCSR(elem)
-            elif elem is not None and not isinstance(elem, zarr.Array):
-                raise TypeError(f"{path!r} is a {encoding}; a store's arrays must be dense or CSR.")
-        if elem is None:
-            hint = (
-                " Build it per graph, e.g. sq.gr.spatial_neighbors_radius(adata, library_key=...)."
-                if "obsp/" in path
-                else ""
-            )
-            raise KeyError(f"the source has no {path!r}.{hint}")
-        return elem
+        try:
+            return ref.get(self.adata)
+        except KeyError:
+            raise KeyError(f"the source has no {path!r}.{_hint(path)}") from None
 
     def _read_batch(self, rows: list[np.ndarray]) -> dict[str, list]:
         """For each array, one block per graph in ``rows``.

@@ -25,6 +25,7 @@ classifiers = [
 dynamic = [ "version" ]
 dependencies = [
   "anndata>=0.13.4", # anndata.acc field references (GraphDataset): A.resolve and A.to_json work from 0.13.4
+  "anndata-utils>=0.2", # GraphDataset reads only the fields it uses from a store
   "lightning",       # GraphDataModule
   "numpy",
   "packaging",       # geome/_annbatch.py checks the zarr version
