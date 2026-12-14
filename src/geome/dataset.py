@@ -171,10 +171,10 @@ class GraphDataset(PygDataset):
     ----------
     source
         An AnnData (in memory, backed or lazy), or a zarr AnnData store: its path, a :class:`zarr.Group`, or any
-        zarr store, e.g. a read-only store over kerchunk references. In a store every graph must be one
-        contiguous run of rows (rows sorted by ``by``), so that a graph is read as one slice per array. A backed
-        AnnData's arrays in zarr are read as a store's are when its graphs are contiguous runs too. These arrays
-        keep the zarr settings in effect when the dataset is made, e.g. zarrs' file handle cache:
+        zarr store. In a store every graph must be one contiguous run of rows (rows sorted by ``by``), so that a
+        graph is read as one slice per array. A backed AnnData's arrays in zarr are read as a store's are when its
+        graphs are contiguous runs too. These arrays keep the zarr settings in effect when the dataset is made,
+        e.g. zarrs' file handle cache:
         ``with zarr.config.set({"codec_pipeline.file_handle_cache_size": 64}): GraphDataset(...)``.
     by
         ``obs`` column, or columns, whose values define the graphs (names, ``A.obs["c"]`` or ``"obs.c"``).
