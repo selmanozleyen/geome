@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Mapping, Sequence
 
@@ -20,7 +21,7 @@ from torch_geometric.utils import from_scipy_sparse_matrix
 from zarr.core.sync import sync
 from zarr.storage import StoreLike
 
-from ._zarr import ZarrCSR, gather, read_runs, runs
+from ._annbatch import CSRContainer, CSRDatasetElems, _fetch_data_dense, _fetch_data_sparse
 
 _ZARRS = {"codec_pipeline.path": "zarrs.ZarrsCodecPipeline"}
 """The zarr setting a store's arrays are opened with: the zarrs (Rust) codec pipeline, which reads sharded stores
@@ -31,6 +32,25 @@ Field = AdRef | LayerAcc | MultiAcc | GraphAcc | str
 """An :mod:`anndata.acc` reference (``A.X``, ``A.layers["k"]``, ``A.obsm["k"]``, ``A.obsp["k"]``, ``A.obs["c"]``)
 or its dotted string (``"layers.k"``). Where a field names one slot's entry (``y``, ``by``, ``edges``, the items
 of a ``node_attrs`` list), a bare name is that entry (``"ct"`` for ``A.obs["ct"]``)."""
+
+
+class ZarrCSR:
+    """A zarr CSR matrix: ``indptr`` held in memory, ``data`` and ``indices`` read as runs of rows."""
+
+    def __init__(self, group: zarr.Group):
+        self.data, self.indices = group["data"], group["indices"]
+        self.indptr = group["indptr"][:]
+        self.width = int(group.attrs["shape"][1])
+
+    @property
+    def elems(self) -> CSRDatasetElems:
+        """What annbatch's sparse fetch reads from."""
+        return CSRDatasetElems(self.indptr, self.indices._async_array, self.data._async_array)
+
+
+async def _gather(coroutines: list) -> list:
+    """Await ``coroutines`` together; call through ``zarr.core.sync.sync`` so they run on zarr's event loop."""
+    return await asyncio.gather(*coroutines)
 
 
 def _on_zarr(elem):
@@ -295,36 +315,28 @@ class GraphDataset(PygDataset):
             return out
         order = np.argsort([int(r[0]) for r in rows], kind="stable")  # read in store order
         ordered = [rows[i] for i in order]
-        merged = runs(np.asarray([int(r[0]) for r in ordered]), np.asarray([int(r[-1]) + 1 for r in ordered]))
-        every = np.concatenate(ordered)
+        every = np.concatenate(ordered)  # ascending, as the graphs are disjoint runs of rows
         bounds = np.cumsum([len(r) for r in ordered])[:-1]
-        coroutines, plan = [], []
+        reads, fetches = {}, []
         for key in keys:
             elem = self._elements[key]
-            plan.append((key, elem, len(coroutines)))
             if isinstance(elem, zarr.Array):
-                coroutines.append(read_runs(elem, merged, 0))
+                reads[key] = np.empty((len(every), *elem.shape[1:]), dtype=elem.dtype)
+                fetches.append(_fetch_data_dense(elem, every, reads[key]))
             else:
-                nnz = [(int(elem.indptr[a]), int(elem.indptr[b])) for a, b in merged]
-                coroutines += [read_runs(elem.data, nnz, 0), read_runs(elem.indices, nnz, 0)]
-        results = sync(gather(coroutines))
-        for key, elem, i in plan:
-            if isinstance(elem, zarr.Array):
-                blocks = np.split(results[i], bounds)
-                if key.startswith("obsp/"):  # a dense graph: its own columns, as a sparse matrix
-                    blocks = [
-                        sp.csr_matrix(b[:, int(r[0]) : int(r[-1]) + 1]) for b, r in zip(blocks, ordered, strict=True)
-                    ]
-            else:
-                data, indices = results[i], results[i + 1]
-                counts = np.split(elem.indptr[every + 1] - elem.indptr[every], bounds)
-                blocks, offset = [], 0
-                for r, c in zip(ordered, counts, strict=True):
-                    ptr = np.r_[0, np.cumsum(c)]
-                    end = offset + ptr[-1]
-                    block = sp.csr_matrix((data[offset:end], indices[offset:end], ptr), shape=(len(r), elem.width))
-                    blocks.append(block[:, int(r[0]) : int(r[-1]) + 1] if key.startswith("obsp/") else block)
-                    offset = end
+                counts = elem.indptr[every + 1] - elem.indptr[every]
+                nnz = int(counts.sum())
+                buffers = np.empty(nnz, elem.data.dtype), np.empty(nnz, elem.indices.dtype), np.r_[0, np.cumsum(counts)]
+                reads[key] = CSRContainer(buffers, (len(every), elem.width), elem.data.dtype)
+                fetches.append(_fetch_data_sparse(elem.elems, every, reads[key]))
+        sync(_gather(fetches))
+        for key in keys:
+            read = reads[key]
+            if isinstance(read, CSRContainer):
+                read = sp.csr_matrix(read.elems, shape=read.shape)
+            blocks = [read[a:b] for a, b in zip(np.r_[0, bounds], np.r_[bounds, len(every)], strict=True)]
+            if key.startswith("obsp/"):  # a graph's own columns, as a sparse matrix
+                blocks = [sp.csr_matrix(b[:, int(r[0]) : int(r[-1]) + 1]) for b, r in zip(blocks, ordered, strict=True)]
             out[key] = [None] * len(rows)
             for j, i_row in enumerate(order):
                 out[key][i_row] = blocks[j]

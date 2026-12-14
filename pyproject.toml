@@ -27,12 +27,13 @@ dependencies = [
   "anndata>=0.13.4", # anndata.acc field references (GraphDataset): A.resolve and A.to_json work from 0.13.4
   "lightning",       # GraphDataModule
   "numpy",
+  "packaging",       # geome/_annbatch.py checks the zarr version
   "pandas",
   "scipy",
   "squidpy",
   "torch",
   "torch-geometric",
-  "zarr>=3.4,<3.5",  # batched store reads use zarr internals (geome/_zarr.py)
+  "zarr>=3.4,<3.5",  # batched store reads use zarr internals (geome/_annbatch.py, theislab/geome#75)
   "zarrs",           # GraphDataset reads stores through the zarrs codec pipeline
 ]
 optional-dependencies.annchain = [ "annchain-anndata; python_version>='3.13'" ] # the geome:graph_datasets step
