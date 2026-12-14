@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Optional
+from dataclasses import dataclass
+from typing import Literal
 
 from anndata import AnnData
 
@@ -21,12 +21,15 @@ class ToCategoryIterator(ToIterable):
     axis (int | str): The axis along which to iterate over the categories. Can be either 0, 1, "obs" or "var".
         0 or "obs" means the categories are in the observation axis.
         1 or "var" means the categories are in the variable axis.
-    preserve_categories (list): If not None, preserves the indicated categories from the Anndata 'obs' and 'var'
+    preserve_categories (bool | list): Restore the categories the input AnnData has on each sub-AnnData, which
+        otherwise drops the ones it does not contain (so a one-hot encoding of a column would get a different width,
+        and its columns a different meaning, per graph). True (default) restores every categorical column of obs and
+        var, a list restores those columns, False restores none.
     """
 
     category: str
     axis: Literal[0, 1, "obs", "var"] = "obs"
-    preserve_categories: list = field(default_factory=list)
+    preserve_categories: bool | list = True
 
     def __post_init__(self):
         if self.axis not in (0, 1, "obs", "var"):
@@ -51,21 +54,19 @@ class ToCategoryIterator(ToIterable):
         cats_df = get_from_loc(adata, f"{self.axis}/{self.category}")
         cats = cats_df.dtypes.categories
         preserved_categories = {"obs": {}, "var": {}}
+        for axis in ("obs", "var"):
+            frame = getattr(adata, axis)
+            keys = frame.columns if self.preserve_categories is True else (self.preserve_categories or [])
+            for key in keys:
+                if key in frame.columns and frame[key].dtype.name == "category" and key != self.category:
+                    preserved_categories[axis][key] = frame[key].cat.categories
 
-        if self.preserve_categories is not None:
-            for key in self.preserve_categories:
-                for axis in ("obs", "var"):
-                    adata_axis = getattr(adata, axis)
-                    if adata_axis is not None:
-                        if key in adata_axis.keys():
-                            if adata_axis[key].dtype.name == "category":
-                                preserved_categories[axis][key] = adata_axis[key].cat.categories
-
-        for cat in cats:
-            # TODO(syelman): is this wise? Maybe create copy only if preserve_categories is True?
-            subadata = adata[cats_df == cat].copy()
+        present = set(cats_df.dropna().unique())
+        for cat in (c for c in cats if c in present):  # no empty graphs for unused categories
+            subadata = adata[cats_df == cat]
+            subadata = subadata.to_memory() if adata.isbacked else subadata.copy()  # backed: load only this subset
             # if categories are preserved
-            if self.preserve_categories:
+            if self.preserve_categories is not False:
                 for axis in ("obs", "var"):
                     for key, val in preserved_categories[axis].items():
                         if key in getattr(subadata, axis):
