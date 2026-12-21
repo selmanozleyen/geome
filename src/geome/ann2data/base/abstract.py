@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
-from typing import Any, Callable
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any
 
 import torch
 from anndata import AnnData
@@ -68,74 +68,33 @@ class Ann2DataAbstract(ABC):
         obj = {}
         for field, locations in self.fields.items():
             obj[field] = self.merge_field(adata, field, locations)
-        return Data(**obj)
+        data = Data(**obj)
+        edge_index = obj.get("edge_index")
+        if edge_index is not None and edge_index.numel() and int(edge_index.max()) >= data.num_nodes:
+            raise ValueError(
+                f"edge_index refers to node {int(edge_index.max())} of a graph with {data.num_nodes} nodes: "
+                "it was computed on a larger AnnData. Add AddEdgeIndex to `transform` (per graph), not `preprocess`."
+            )
+        return data
 
-    def __call__(self, 
-                 adata: AnnData | Iterable[AnnData],
-                 save_subadata: bool = False,
-                 save_data: bool = False,
-                 save_preprocessed: bool = False) -> Iterable[Data]:
-        """Convert an AnnData object to a PyTorch compatible data object.
+    def __call__(self, adata: AnnData | Iterable[AnnData]) -> Iterator[Data]:
+        """Convert an AnnData object to PyTorch Geometric data objects, one (sub)AnnData at a time.
 
         Args:
         ----
         adata: The AnnData object to be converted.
-        save_subadata: If True, save the subadata objects.
-        save_data: If True, save the data objects.
-        save_preprocessed: If True, save the preprocessed AnnData object.
 
         Yields
         ------
-        PyTorch Geometric compatible data object.
-
+        One PyTorch Geometric data object per (sub)AnnData.
         """
-        if save_subadata or save_data or save_preprocessed:
-            res = {}
-        else:
-            res = None
-            
-        # do the given preprocessing steps.
         if self._preprocess is not None:
             adata = self._preprocess(adata)
-            if save_preprocessed:
-                res['preprocessed'] = adata
-        # convert adata to iterable if it is specified
-        adata_iter = adata
-        if self._adata2iterable is not None:
-            adata_iter = self._adata2iterable(adata)
-            
-        if save_subadata:
-            res['subadata'] = []
-        if save_data:
-            res['data'] = []
-
-        # iterate trough adata.
-        data_objects = []
-        for subadata in adata_iter:
+        for subadata in adata if self._adata2iterable is None else self._adata2iterable(adata):
             if self._transform is not None:
                 subadata = self._transform(subadata)
-                
-            current_data_obj = self.create_data_obj(subadata)
-            data_objects.append(current_data_obj)
-        
-            if save_subadata:
-                res['subadata'].append(subadata)
-            if save_data:
-                res['data'].append(current_data_obj)
-            
-        return data_objects, res
-
+            yield self.create_data_obj(subadata)
 
     def to_list(self, adata: AnnData | Iterable[AnnData]) -> list[Data]:
-        """Convert an AnnData object to a list of PyTorch compatible data objects.
-
-        Args:
-        ----
-        adata: The AnnData object to be converted.
-
-        Returns
-        -------
-        A list of PyTorch Geometric compatible data objects.
-        """
+        """Convert an AnnData object to a list of PyTorch Geometric data objects."""
         return list(self(adata))
-    

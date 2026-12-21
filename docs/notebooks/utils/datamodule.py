@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Literal
 
-import pytorch_lightning as pl
+import lightning.pytorch as pl
 from torch_geometric.data import Batch, Data
 from torch_geometric.loader import DataListLoader, NeighborLoader
 from torch_geometric.transforms import RandomNodeSplit

@@ -1,3 +1,5 @@
+import warnings
+
 from .add_adj_matrix import AddAdjMatrix
 from .add_design_matrix import AddDesignMatrix
 from .add_edge_index import AddEdgeIndex, AddEdgeIndexFromAdj
@@ -18,3 +20,10 @@ __all__ = [
     "Subset",
     "SaveOneHotEncodeLabels",
 ]
+
+warnings.warn(
+    "geome.transforms is deprecated and will be removed: build graphs with geome.GraphDataset from an AnnData whose "
+    "obsp already holds them (e.g. squidpy's spatial_neighbors_radius with library_key=...).",
+    FutureWarning,
+    stacklevel=2,
+)
