@@ -142,6 +142,17 @@ def test_a_dense_graph_in_a_store_gives_the_same_edges(adata, tmp_path):
     _assert_same(_items(in_memory), _items(stored), ("x", "edge_index"))
 
 
+@pytest.mark.parametrize("ordered", [False, True])
+def test_dense_zarr_edges_match_in_memory(adata, store, ordered):
+    source = ad.read_zarr(store) if ordered else adata
+    key = "spatial_connectivities"
+    source.obsp[key] = source.obsp[key].toarray()
+    expected = GraphDataset(source, by=BY).__getitems__([4, 0])
+    source.obsp[key] = zarr.array(source.obsp[key], chunks=(8, 8 if ordered else source.n_obs))
+    actual = GraphDataset(source, by=BY).__getitems__([4, 0])
+    _assert_same(expected, actual, ("row", "edge_index"))
+
+
 def test_every_spelling_gives_the_same_graphs(store):
     datasets = [
         GraphDataset(store, by=BY, x=A.layers["log1p"], y=A.obs["ct"], node_attrs={"emb": A.obsm["latent"]}),

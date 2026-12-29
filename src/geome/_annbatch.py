@@ -7,6 +7,7 @@ Copied from scverse/annbatch@cf3cc36e1677c6922b7fa906b2fb1d321ddc8280 (MIT Licen
 ``CSRContainer`` and ``MultiBasicIndexer`` from ``src/annbatch/utils.py``; ``zarr_version``, ``CSRDatasetElems`` and
 the ``Loader`` methods ``_fetch_data_dense`` and ``_fetch_data_sparse`` from ``src/annbatch/loader.py``, as functions
 (without ``self`` and ``@_fetch_data.register``). Keep it in step with annbatch.
+The row offsets in ``MultiBasicIndexer`` follow scverse/annbatch#326.
 """
 
 from __future__ import annotations
@@ -48,13 +49,15 @@ class MultiBasicIndexer(zarr.core.indexing.Indexer):
         self.indexers = indexers
 
     def __iter__(self):
-        total = 0
-        for i in self.indexers:
-            for c in i:
-                out_selection = c[2]
-                gap = out_selection[0].stop - out_selection[0].start
-                yield type(c)(c[0], c[1], (slice(total, total + gap), *out_selection[1:]), c[3])
-                total += gap
+        row_offset = 0
+        for indexer in self.indexers:
+            for chunk in indexer:
+                selection = chunk.out_selection
+                rows = selection[0]
+                shifted = slice(row_offset + rows.start, row_offset + rows.stop, rows.step)
+                yield chunk._replace(out_selection=(shifted, *selection[1:]))
+            # Chunks along other axes share output rows. Advance once per row range.
+            row_offset += indexer.shape[0]
 
 
 class CSRDatasetElems(NamedTuple):

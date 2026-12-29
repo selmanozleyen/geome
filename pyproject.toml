@@ -27,12 +27,13 @@ dependencies = [
   "anndata>=0.13.4", # anndata.acc field references (GraphDataset): A.resolve and A.to_json work from 0.13.4
   "anndata-utils>=0.2", # GraphDataset reads only the fields it uses from a store
   "lightning",       # GraphDataModule
+  "numba!=0.63.0b1", # This beta permits NumPy 2.6 but calls the removed np.row_stack when importing Squidpy.
   "numpy",
   "packaging",       # geome/_annbatch.py checks the zarr version
   "pandas",
   "scipy",
   "squidpy",
-  "torch",
+  "torch<2.16",      # PyG 2.8 calls torch.jit.script on import (pyg-team/pytorch_geometric#10979).
   "torch-geometric",
   "zarr>=3.4,<3.5",  # batched store reads use zarr internals (geome/_annbatch.py, theislab/geome#75)
   "zarrs",           # GraphDataset reads stores through the zarrs codec pipeline

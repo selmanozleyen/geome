@@ -267,13 +267,13 @@ class GraphDataset(PygDataset):
                 raise ValueError(f"no graph has {split_key}={split!r}; the values are {sorted(set(values))}.")
             keep = (values == split).to_numpy()
         self._rows = [r for r, k in zip(rows, keep, strict=True) if k]
-        contiguous = all(len(r) == 0 or r[-1] - r[0] + 1 == len(r) for r in self._rows)
-        if from_store and not contiguous:
+        self._contiguous = all(r[-1] - r[0] + 1 == len(r) for r in self._rows)
+        if from_store and not self._contiguous:
             raise ValueError(
                 f"{source} is not ordered by {by}: a graph's rows are not contiguous, so it cannot be read as "
                 "a slice. Write the store with its rows sorted by those columns."
             )
-        if contiguous:  # arrays backed in zarr, a store's or a backed AnnData's, are read in batches
+        if self._contiguous:  # arrays backed in zarr, a store's or a backed AnnData's, are read in batches
             with zarr.config.set(_ZARRS):
                 self._elements = {key: _on_zarr(elem) for key, elem in self._elements.items()}
         self.var_names = [str(v) for v in var_names]
@@ -334,7 +334,7 @@ class GraphDataset(PygDataset):
             if isinstance(read, CSRContainer):
                 read = sp.csr_matrix(read.elems, shape=read.shape)
             blocks = [read[a:b] for a, b in zip(np.r_[0, bounds], np.r_[bounds, len(every)], strict=True)]
-            if key.startswith("obsp/"):  # a graph's own columns, as a sparse matrix
+            if key == self.edges_key:  # a graph's own columns, as a sparse matrix
                 blocks = [sp.csr_matrix(b[:, int(r[0]) : int(r[-1]) + 1]) for b, r in zip(blocks, ordered, strict=True)]
             out[key] = [None] * len(rows)
             for j, i_row in enumerate(order):
@@ -342,18 +342,18 @@ class GraphDataset(PygDataset):
         return out
 
     def _batched(self, key: str) -> bool:
-        return isinstance(self._elements[key], zarr.Array | ZarrCSR)
+        return self._contiguous and isinstance(self._elements[key], zarr.Array | ZarrCSR)
 
     def _read(self, path: str, rows: np.ndarray):
         elem = self._elements[path]
         a, b = int(rows[0]), int(rows[-1]) + 1
-        contiguous = b - a == len(rows)
-        block = elem[a:b] if contiguous else elem[rows]
+        selection = slice(a, b) if b - a == len(rows) else rows
+        is_graph = path == self.edges_key
+        if is_graph and isinstance(elem, zarr.Array):
+            return sp.csr_matrix(elem.oindex[selection, selection])
+        block = elem[selection]
         block = block.compute() if hasattr(block, "compute") else block  # a lazy (dask) AnnData
-        if path.startswith("obsp/"):
-            block = sp.csr_matrix(block)
-            return block[:, a:b] if contiguous else block[:, rows]
-        return block
+        return sp.csr_matrix(block)[:, selection] if is_graph else block
 
     def len(self) -> int:
         """Number of graphs."""
